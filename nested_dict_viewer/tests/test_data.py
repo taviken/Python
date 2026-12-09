@@ -1,6 +1,13 @@
+import json
+
 import pytest
 
-from nested_dict_viewer.data import flatten_dict, parse_edited_value, parse_records
+from nested_dict_viewer.data import (
+    flatten_dict,
+    parse_edited_value,
+    parse_records,
+    serialize_records,
+)
 
 
 def test_parse_records_flattens_json_and_python_dicts_and_collects_source_lines():
@@ -59,6 +66,32 @@ def test_flatten_dict_preserves_empty_dicts_and_lists_as_values():
 )
 def test_parse_edited_value_preserves_literals_and_accepts_plain_text(text, expected):
     assert parse_edited_value(text) == expected
+
+
+def test_serialize_records_restores_nested_json_in_input_order():
+    output = serialize_records(
+        [
+            {"timestamp": "later", "data.id": 67890, "data.payload": "edited"},
+            {"timestamp": "earlier", "data.id": 12345, "data.payload": "foobar"},
+        ]
+    )
+
+    assert [json.loads(line) for line in output.splitlines()] == [
+        {
+            "timestamp": "later",
+            "data": {"id": 67890, "payload": "edited"},
+        },
+        {
+            "timestamp": "earlier",
+            "data": {"id": 12345, "payload": "foobar"},
+        },
+    ]
+    assert output.endswith("\n")
+
+
+def test_serialize_records_rejects_conflicting_flattened_paths():
+    with pytest.raises(ValueError, match="conflicts with another key"):
+        serialize_records([{"data": "value", "data.id": 12345}])
 
 
 @pytest.mark.parametrize(

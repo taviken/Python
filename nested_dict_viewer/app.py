@@ -2,7 +2,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .data import Record, parse_edited_value, parse_records
+from .data import Record, parse_edited_value, parse_records, serialize_records
 
 
 BACKGROUND = "#17191f"
@@ -116,6 +116,11 @@ class NestedDictViewer:
         ).pack(side="left")
         ttk.Button(
             copied_header,
+            text="Save as…",
+            command=self.save_copied_records,
+        ).pack(side="right")
+        ttk.Button(
+            copied_header,
             text="Clear",
             command=self._clear_copied_records,
         ).pack(side="right")
@@ -139,6 +144,43 @@ class NestedDictViewer:
 
         self.status_label = ttk.Label(self.root, text="No file loaded", style="Muted.TLabel")
         self.status_label.pack(anchor="w", padx=20, pady=(0, 12))
+
+    def save_copied_records(self) -> None:
+        items = self.copied_tree.get_children()
+        if not items:
+            messagebox.showinfo(
+                "No records to save",
+                "Copy at least one dictionary into the right pane first.",
+                parent=self.root,
+            )
+            return
+
+        selected = filedialog.asksaveasfilename(
+            title="Save copied records",
+            defaultextension=".jsonl",
+            filetypes=(
+                ("JSON Lines files", "*.jsonl"),
+                ("Text files", "*.txt"),
+                ("All files", "*"),
+            ),
+        )
+        if not selected:
+            return
+
+        try:
+            output = serialize_records(
+                [self._copied_fields[item] for item in items]
+            )
+            Path(selected).write_text(output, encoding="utf-8")
+        except (OSError, UnicodeError, TypeError, ValueError) as error:
+            messagebox.showerror("Could not save records", str(error), parent=self.root)
+            return
+
+        messagebox.showinfo(
+            "Records saved",
+            f"Saved {len(items)} edited, ordered records to:\n{selected}",
+            parent=self.root,
+        )
 
     def _create_record_tree(
         self, parent: ttk.Frame, *, selectmode: str

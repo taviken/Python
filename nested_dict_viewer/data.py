@@ -63,3 +63,32 @@ def parse_edited_value(text: str) -> object:
             return ast.literal_eval(text)
         except (SyntaxError, ValueError):
             return text
+
+
+def unflatten_dict(fields: dict[str, object]) -> dict[str, object]:
+    nested: dict[str, object] = {}
+    for path, value in fields.items():
+        parts = path.split(".")
+        current = nested
+        for part in parts[:-1]:
+            child = current.get(part)
+            if child is None and part not in current:
+                child = {}
+                current[part] = child
+            if not isinstance(child, dict):
+                raise ValueError(f"flattened key {path!r} conflicts with another key")
+            current = child
+
+        leaf = parts[-1]
+        if leaf in current:
+            raise ValueError(f"flattened key {path!r} conflicts with another key")
+        current[leaf] = value
+    return nested
+
+
+def serialize_records(records: list[dict[str, object]]) -> str:
+    lines = [
+        json.dumps(unflatten_dict(record), ensure_ascii=False, allow_nan=False)
+        for record in records
+    ]
+    return "\n".join(lines) + ("\n" if lines else "")
