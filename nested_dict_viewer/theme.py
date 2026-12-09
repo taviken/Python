@@ -1,0 +1,5 @@
+BACKGROUND = "#17191f"
+PANEL = "#20232b"
+FOREGROUND = "#e6e8ed"
+MUTED = "#a3a9b5"
+ACCENT = "#7aa2f7"
