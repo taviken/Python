@@ -1,6 +1,11 @@
 import ast
 import json
+import math
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+
+TIMESTAMP_KEY = "timestamp"
 
 
 @dataclass(frozen=True)
@@ -92,3 +97,41 @@ def serialize_records(records: list[dict[str, object]]) -> str:
         for record in records
     ]
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def resequence_timestamps(
+    records: list[dict[str, object]],
+    delta_seconds: float,
+    origin: datetime | None = None,
+) -> datetime | None:
+    if not records:
+        return origin
+
+    timestamp_records = [TIMESTAMP_KEY in record for record in records]
+    if not any(timestamp_records):
+        return origin
+    if not all(timestamp_records):
+        raise ValueError("every copied record must have a timestamp")
+    if not math.isfinite(delta_seconds) or delta_seconds < 0:
+        raise ValueError("timestamp delta must be a finite, non-negative number")
+
+    if origin is None:
+        first_timestamp = records[0][TIMESTAMP_KEY]
+        if not isinstance(first_timestamp, str):
+            raise ValueError("the first record timestamp must be a date-time string")
+        try:
+            origin = datetime.fromisoformat(first_timestamp)
+        except ValueError as error:
+            raise ValueError("the first record timestamp is not a valid ISO date-time") from error
+
+    try:
+        timestamps = [
+            (origin + timedelta(seconds=delta_seconds * index)).isoformat(sep=" ")
+            for index in range(len(records))
+        ]
+    except OverflowError as error:
+        raise ValueError("timestamp delta is too large") from error
+
+    for record, timestamp in zip(records, timestamps):
+        record[TIMESTAMP_KEY] = timestamp
+    return origin

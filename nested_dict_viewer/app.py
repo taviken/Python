@@ -1,8 +1,16 @@
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .data import Record, parse_edited_value, parse_records, serialize_records
+from .data import (
+    TIMESTAMP_KEY,
+    Record,
+    parse_edited_value,
+    parse_records,
+    resequence_timestamps,
+    serialize_records,
+)
 
 
 BACKGROUND = "#17191f"
@@ -22,6 +30,7 @@ class NestedDictViewer:
 
         self._source_records: dict[str, tuple[int, Record]] = {}
         self._copied_fields: dict[str, dict[str, object]] = {}
+        self._timestamp_origin: datetime | None = None
         self._drag_item: str | None = None
         self._active_value_editor: tk.Entry | None = None
 
@@ -129,6 +138,23 @@ class NestedDictViewer:
             text="Remove selected",
             command=self._remove_selected_records,
         ).pack(side="right", padx=(0, 8))
+
+        delta_controls = ttk.Frame(copied_panel, style="Panel.TFrame")
+        delta_controls.pack(fill="x", pady=(0, 8))
+        ttk.Label(delta_controls, text="Timestamp interval (seconds)").pack(side="left")
+        self.delta_var = tk.StringVar(value="0.1")
+        delta_spinbox = ttk.Spinbox(
+            delta_controls,
+            from_=0.0,
+            to=86400.0,
+            increment=0.1,
+            width=9,
+            textvariable=self.delta_var,
+            command=self._apply_timestamp_delta,
+        )
+        delta_spinbox.pack(side="left", padx=(8, 0))
+        delta_spinbox.bind("<Return>", self._apply_timestamp_delta)
+        delta_spinbox.bind("<FocusOut>", self._apply_timestamp_delta)
         self.copied_tree = self._create_record_tree(copied_panel, selectmode="extended")
         self.copied_tree.bind("<ButtonPress-1>", self._start_reorder)
         self.copied_tree.bind("<B1-Motion>", self._update_drop_indicator)
@@ -243,6 +269,7 @@ class NestedDictViewer:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._source_records.clear()
         self._copied_fields.clear()
+        self._timestamp_origin = None
 
         for index, record in enumerate(records, start=1):
             parent = self.source_tree.insert(
@@ -268,9 +295,20 @@ class NestedDictViewer:
             ),
             key=lambda entry: entry[0],
         )
+        if not selected:
+            return
+        if not self._resequence_copied_timestamps():
+            return
+
+        added_items = []
         for index, record in selected:
             parent = self._insert_record(self.copied_tree, index, record)
             self._copied_fields[parent] = dict(record.fields)
+            added_items.append(parent)
+        if not self._resequence_copied_timestamps():
+            for item in added_items:
+                self.copied_tree.delete(item)
+                self._copied_fields.pop(item, None)
         self._update_status()
 
     def _insert_record(
@@ -291,15 +329,51 @@ class NestedDictViewer:
             self.copied_tree.parent(item) or item
             for item in self.copied_tree.selection()
         }
+        if not selected_records or not self._resequence_copied_timestamps():
+            return
         for parent in selected_records:
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
+        if not self.copied_tree.get_children():
+            self._timestamp_origin = None
+        self._resequence_copied_timestamps()
         self._update_status()
 
     def _clear_copied_records(self) -> None:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._copied_fields.clear()
+        self._timestamp_origin = None
         self._update_status()
+
+    def _apply_timestamp_delta(self, _event: tk.Event | None = None) -> None:
+        self._resequence_copied_timestamps()
+
+    def _resequence_copied_timestamps(self) -> bool:
+        items = self.copied_tree.get_children()
+        records = [self._copied_fields[item] for item in items]
+        try:
+            delta_seconds = float(self.delta_var.get())
+            origin = resequence_timestamps(
+                records,
+                delta_seconds,
+                self._timestamp_origin,
+            )
+        except (ValueError, OverflowError) as error:
+            messagebox.showerror(
+                "Could not update timestamps", str(error), parent=self.root
+            )
+            return False
+
+        self._timestamp_origin = origin
+        for parent in items:
+            fields = self._copied_fields[parent]
+            for child in self.copied_tree.get_children(parent):
+                values = list(self.copied_tree.item(child, "values"))
+                if values and values[0] == TIMESTAMP_KEY:
+                    values[1] = repr(fields[TIMESTAMP_KEY])
+                    self.copied_tree.item(child, values=values)
+                    break
+        return True
 
     def _begin_value_edit(self, event: tk.Event) -> None:
         tree = event.widget
@@ -379,6 +453,10 @@ class NestedDictViewer:
             copied_fields = self._copied_fields.get(parent)
             if copied_fields is not None:
                 copied_fields[key] = value
+                if key == TIMESTAMP_KEY:
+                    if self.copied_tree.get_children()[0] == parent:
+                        self._timestamp_origin = None
+                    self._resequence_copied_timestamps()
 
     def _start_reorder(self, event: tk.Event) -> None:
         item = self.copied_tree.identify_row(event.y)
@@ -449,8 +527,11 @@ class NestedDictViewer:
             for sibling in self.copied_tree.get_children()
             if sibling != item
         ]
+        if not self._resequence_copied_timestamps():
+            return
         if not target:
             self.copied_tree.move(item, "", len(siblings))
+            self._resequence_copied_timestamps()
             return
         if target == item or target not in siblings:
             return
@@ -461,14 +542,21 @@ class NestedDictViewer:
         place_after = event.y >= (bounds[0] + bounds[1]) / 2
         position = siblings.index(target) + int(place_after)
         self.copied_tree.move(item, "", position)
+        self._resequence_copied_timestamps()
 
     def _update_status(self) -> None:
         record_count = len(self._source_records)
         copied_count = len(self.copied_tree.get_children())
+        timestamp_hint = (
+            " · Timestamps start at the first copied record"
+            if self._timestamp_origin is not None
+            else ""
+        )
         self.status_label.configure(
             text=(
                 f"{record_count} dictionaries · {copied_count} copied"
                 " · Double-click a value to edit"
+                f"{timestamp_hint}"
                 " · Select and copy records, then drag to reorder"
             )
         )

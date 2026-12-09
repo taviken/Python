@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 import pytest
 
@@ -6,6 +7,7 @@ from nested_dict_viewer.data import (
     flatten_dict,
     parse_edited_value,
     parse_records,
+    resequence_timestamps,
     serialize_records,
 )
 
@@ -92,6 +94,48 @@ def test_serialize_records_restores_nested_json_in_input_order():
 def test_serialize_records_rejects_conflicting_flattened_paths():
     with pytest.raises(ValueError, match="conflicts with another key"):
         serialize_records([{"data": "value", "data.id": 12345}])
+
+
+def test_resequence_timestamps_tracks_order_and_uses_fixed_origin():
+    origin = datetime.fromisoformat("2026-12-08 20:00:14.665549")
+    records = [
+        {"timestamp": "2026-12-08 20:00:14.665549", "id": 1},
+        {"timestamp": "2026-12-08 20:00:15.665549", "id": 2},
+    ]
+
+    start = resequence_timestamps(records, 0.1)
+    assert start == origin
+    assert [record["timestamp"] for record in records] == [
+        "2026-12-08 20:00:14.665549",
+        "2026-12-08 20:00:14.765549",
+    ]
+
+    records.reverse()
+    resequence_timestamps(records, 0.2, start)
+    assert [record["timestamp"] for record in records] == [
+        "2026-12-08 20:00:14.665549",
+        "2026-12-08 20:00:14.865549",
+    ]
+
+
+def test_resequence_timestamps_leaves_records_without_timestamps_unchanged():
+    records = [{"id": 1}, {"id": 2}]
+
+    assert resequence_timestamps(records, 0.1) is None
+    assert records == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.parametrize(
+    ("records", "delta", "message"),
+    [
+        ([{"timestamp": "2026-12-08 20:00:14"}], -0.1, "non-negative"),
+        ([{"timestamp": "not a timestamp"}], 0.1, "valid ISO date-time"),
+        ([{"timestamp": "2026-12-08 20:00:14"}, {"id": 2}], 0.1, "every copied record"),
+    ],
+)
+def test_resequence_timestamps_rejects_invalid_input(records, delta, message):
+    with pytest.raises(ValueError, match=message):
+        resequence_timestamps(records, delta)
 
 
 @pytest.mark.parametrize(
