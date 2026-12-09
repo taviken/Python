@@ -1,0 +1,41 @@
+import pytest
+
+from nested_dict_viewer.data import flatten_dict, parse_records
+
+
+def test_parse_records_flattens_json_and_python_dicts_and_collects_source_lines():
+    records = parse_records(
+        '{"user": {"name": "Ada", "active": true}}\n'
+        "\n"
+        "{'user': {'name': 'Grace'}, 'count': 2}\n"
+    )
+
+    assert records[0].line_number == 1
+    assert records[0].fields == {"user.name": "Ada", "user.active": True}
+    assert records[1].line_number == 3
+    assert records[1].fields == {"user.name": "Grace", "count": 2}
+    assert {key for record in records for key in record.fields} == {
+        "user.name",
+        "user.active",
+        "count",
+    }
+
+
+def test_flatten_dict_preserves_empty_dicts_and_lists_as_values():
+    assert flatten_dict({"empty": {}, "items": [1, 2]}) == {
+        "empty": {},
+        "items": [1, 2],
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("not a dictionary", "Line 1: expected a JSON or Python-literal dictionary"),
+        ("[1, 2]", "Line 1: each non-empty line must contain a dictionary"),
+        ("{1: 'value'}", "Line 1: dictionary keys must be strings"),
+    ],
+)
+def test_parse_records_reports_invalid_lines(text, message):
+    with pytest.raises(ValueError, match=message):
+        parse_records(text)
