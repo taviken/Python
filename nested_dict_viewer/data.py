@@ -2,12 +2,14 @@ import ast
 import json
 import math
 import re
+import zlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 
 TIMESTAMP_KEY = "timestamp"
 PROJECT_FORMAT = "nested-dict-viewer"
+PROJECT_MAGIC = b"NDVP\x01"
 
 
 @dataclass(frozen=True)
@@ -170,18 +172,25 @@ def serialize_records(records: list[dict[str, object]]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def serialize_project(project: dict[str, object]) -> str:
+def serialize_project(project: dict[str, object]) -> bytes:
     document = {
         "format": PROJECT_FORMAT,
         "version": 1,
         **project,
     }
-    return json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+    payload = json.dumps(document, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return PROJECT_MAGIC + zlib.compress(payload, level=9)
 
 
-def parse_project(text: str) -> dict[str, object]:
+def parse_project(content: bytes) -> dict[str, object]:
+    if not content.startswith(PROJECT_MAGIC):
+        raise ValueError("file is not a Nested Dictionary Viewer project")
     try:
-        project = json.loads(text)
+        payload = zlib.decompress(content[len(PROJECT_MAGIC) :]).decode("utf-8")
+    except (zlib.error, UnicodeDecodeError) as error:
+        raise ValueError("project file is corrupt or unsupported") from error
+    try:
+        project = json.loads(payload)
     except json.JSONDecodeError as error:
         raise ValueError("project file is not valid JSON") from error
 

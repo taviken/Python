@@ -115,12 +115,15 @@ def test_project_round_trip_preserves_records_filters_and_timestamp_state():
         "active_filter": {"key": "data.id", "operator": "==", "value": 42},
     }
 
-    assert parse_project(serialize_project(project)) == project
+    serialized = serialize_project(project)
+    assert serialized.startswith(b"NDVP\x01")
+    assert b'"source_records"' not in serialized
+    assert parse_project(serialized) == project
 
 
 def test_parse_project_rejects_unknown_format():
-    with pytest.raises(ValueError, match="unsupported project"):
-        parse_project('{"format": "other", "version": 1}')
+    with pytest.raises(ValueError, match="not a Nested Dictionary Viewer project"):
+        parse_project(b'{"format": "other", "version": 1}')
 
 
 def test_serialize_records_rejects_conflicting_flattened_paths():

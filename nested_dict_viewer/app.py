@@ -445,9 +445,8 @@ class NestedDictViewer:
                 "filter_query": self.key_query_var.get(),
                 "active_filter": active_filter,
             }
-            Path(selected).write_text(
+            Path(selected).write_bytes(
                 serialize_project(project),
-                encoding="utf-8",
             )
         except (OSError, UnicodeError, TypeError, ValueError) as error:
             messagebox.showerror("Could not save project", str(error), parent=self.root)
@@ -472,7 +471,7 @@ class NestedDictViewer:
             return
 
         try:
-            project = parse_project(Path(selected).read_text(encoding="utf-8"))
+            project = parse_project(Path(selected).read_bytes())
         except (OSError, UnicodeError, ValueError) as error:
             messagebox.showerror("Could not open project", str(error), parent=self.root)
             return
