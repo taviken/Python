@@ -2,7 +2,7 @@ from copy import deepcopy
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .data import (
     TIMESTAMP_KEY,
@@ -11,6 +11,7 @@ from .data import (
     parse_records,
     resequence_timestamps,
     serialize_records,
+    unflatten_dict,
 )
 
 
@@ -33,6 +34,7 @@ class NestedDictViewer:
         self._copied_fields: dict[str, dict[str, object]] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
         self._record_clipboard: tuple[str, int, dict[str, object]] | None = None
+        self._field_clipboard: tuple[str, object] | None = None
         self._timestamp_origin: datetime | None = None
         self._drag_item: str | None = None
         self._active_value_editor: tk.Entry | None = None
@@ -371,9 +373,9 @@ class NestedDictViewer:
     def _show_record_context_menu(self, event: tk.Event) -> str:
         tree = event.widget
         item = tree.identify_row(event.y)
-        record_item = item
-        if item:
-            record_item = tree.parent(item) or item
+        field_item = item if item and tree.parent(item) else None
+        record_item = (tree.parent(item) if field_item else item) if item else None
+        if record_item:
             tree.selection_set(record_item)
             tree.focus(record_item)
 
@@ -385,12 +387,28 @@ class NestedDictViewer:
             activebackground="#39445c",
             activeforeground=FOREGROUND,
         )
-        menu.add_command(
-            label="Copy record",
-            command=lambda: self._copy_record_to_clipboard(tree, record_item),
-            state="normal" if record_item else "disabled",
-        )
-        menu.add_separator()
+        if record_item:
+            menu.add_command(
+                label="Add key/value pair…",
+                command=lambda: self._prompt_add_field_pair(tree, record_item),
+            )
+        if field_item:
+            menu.add_command(
+                label="Copy key/value pair",
+                command=lambda: self._copy_field_pair(tree, field_item),
+            )
+            menu.add_command(
+                label="Delete key/value pair",
+                command=lambda: self._delete_field_pair(tree, field_item),
+            )
+        if record_item:
+            menu.add_command(
+                label="Copy record",
+                command=lambda: self._copy_record_to_clipboard(tree, record_item),
+            )
+
+        if record_item or self._record_clipboard or self._field_clipboard:
+            menu.add_separator()
         if tree is self.copied_tree:
             paste_label = "Paste record here" if record_item else "Paste record at end"
             paste_target = record_item
@@ -402,6 +420,12 @@ class NestedDictViewer:
             command=lambda: self._paste_record(paste_target),
             state="normal" if self._record_clipboard else "disabled",
         )
+        if record_item:
+            menu.add_command(
+                label="Paste key/value pair",
+                command=lambda: self._paste_field_pair(tree, record_item),
+                state="normal" if self._field_clipboard else "disabled",
+            )
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -428,6 +452,181 @@ class NestedDictViewer:
             line_number = self._line_number_from_label(label)
 
         self._record_clipboard = (label, line_number, deepcopy(fields))
+
+    def _copy_field_pair(self, tree: ttk.Treeview, item: str) -> None:
+        parent = tree.parent(item)
+        values = tree.item(item, "values")
+        if not parent or len(values) < 2:
+            return
+
+        fields = self._get_record_fields(tree, parent)
+        key = values[0]
+        if fields is not None and key in fields:
+            self._field_clipboard = (key, deepcopy(fields[key]))
+
+    def _prompt_add_field_pair(self, tree: ttk.Treeview, parent: str) -> None:
+        key = simpledialog.askstring(
+            "Add key/value pair",
+            "Key (use dots for nested paths):",
+            parent=self.root,
+        )
+        if key is None:
+            return
+        if not self._valid_flattened_key(key):
+            messagebox.showerror(
+                "Invalid key",
+                "Enter a non-empty key without empty dotted path segments.",
+                parent=self.root,
+            )
+            return
+
+        value_text = simpledialog.askstring(
+            "Add key/value pair",
+            f"Value for {key}:",
+            parent=self.root,
+        )
+        if value_text is None:
+            return
+        self._write_field_pair(tree, parent, key, parse_edited_value(value_text))
+
+    @staticmethod
+    def _valid_flattened_key(key: str) -> bool:
+        return bool(key) and all(part.strip() for part in key.split("."))
+
+    def _paste_field_pair(self, tree: ttk.Treeview, parent: str) -> None:
+        if not self._field_clipboard:
+            return
+        key, value = self._field_clipboard
+        fields = self._get_record_fields(tree, parent)
+        if fields is None:
+            return
+        if key in fields and not messagebox.askyesno(
+            "Replace key/value pair?",
+            f"{key!r} already exists. Replace its value?",
+            parent=self.root,
+        ):
+            return
+        self._write_field_pair(tree, parent, key, deepcopy(value))
+
+    def _delete_field_pair(self, tree: ttk.Treeview, item: str) -> None:
+        parent = tree.parent(item)
+        values = tree.item(item, "values")
+        if not parent or not values:
+            return
+        fields = self._get_record_fields(tree, parent)
+        key = values[0]
+        if fields is None or key not in fields:
+            return
+
+        if tree is self.copied_tree and key == TIMESTAMP_KEY:
+            if len(self.copied_tree.get_children()) > 1:
+                messagebox.showerror(
+                    "Cannot delete timestamp",
+                    "Copied records use timestamps to maintain their sequence. "
+                    "Remove the record instead, or keep a timestamp on every record.",
+                    parent=self.root,
+                )
+                return
+            self._timestamp_anchors.pop(parent, None)
+            self._timestamp_origin = None
+
+        del fields[key]
+        tree.delete(item)
+        if tree is self.copied_tree and key == TIMESTAMP_KEY:
+            self._timestamp_anchors.clear()
+        self._update_status()
+
+    def _get_record_fields(
+        self, tree: ttk.Treeview, parent: str
+    ) -> dict[str, object] | None:
+        if tree is self.source_tree:
+            source_record = self._source_records.get(parent)
+            return source_record[1].fields if source_record else None
+        if tree is self.copied_tree:
+            return self._copied_fields.get(parent)
+        return None
+
+    def _write_field_pair(
+        self, tree: ttk.Treeview, parent: str, key: str, value: object
+    ) -> None:
+        if not self._valid_flattened_key(key):
+            messagebox.showerror("Invalid key", "The key cannot be empty.", parent=self.root)
+            return
+        fields = self._get_record_fields(tree, parent)
+        if fields is None:
+            return
+
+        if tree is self.copied_tree and key == TIMESTAMP_KEY:
+            items = self.copied_tree.get_children()
+            if len(items) > 1 and TIMESTAMP_KEY not in fields:
+                messagebox.showerror(
+                    "Cannot add timestamp",
+                    "Copied records require timestamps consistently. "
+                    "Edit the timestamp on an existing timestamped record instead.",
+                    parent=self.root,
+                )
+                return
+            if not isinstance(value, str):
+                messagebox.showerror(
+                    "Invalid timestamp",
+                    "Enter the timestamp as an ISO date-time string.",
+                    parent=self.root,
+                )
+                return
+            try:
+                timestamp_anchor = datetime.fromisoformat(value)
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid timestamp",
+                    "Enter the timestamp as an ISO date-time string.",
+                    parent=self.root,
+                )
+                return
+        else:
+            timestamp_anchor = None
+
+        candidate = dict(fields)
+        candidate[key] = value
+        try:
+            unflatten_dict(candidate)
+        except ValueError as error:
+            messagebox.showerror("Invalid key", str(error), parent=self.root)
+            return
+
+        missing = object()
+        previous_value = fields.get(key, missing)
+        previous_anchor = self._timestamp_anchors.get(parent)
+        fields[key] = value
+        existing_item = next(
+            (
+                child
+                for child in tree.get_children(parent)
+                if tree.item(child, "values")
+                and tree.item(child, "values")[0] == key
+            ),
+            None,
+        )
+        if existing_item:
+            tree.item(existing_item, values=(key, repr(value)))
+            field_row = existing_item
+        else:
+            field_row = tree.insert(parent, "end", values=(key, repr(value)))
+
+        if tree is self.copied_tree and key == TIMESTAMP_KEY:
+            self._timestamp_anchors[parent] = timestamp_anchor
+            if not self._resequence_copied_timestamps():
+                if previous_value is missing:
+                    fields.pop(key, None)
+                    tree.delete(field_row)
+                else:
+                    fields[key] = previous_value
+                    tree.item(field_row, values=(key, repr(previous_value)))
+                if previous_anchor is None:
+                    self._timestamp_anchors.pop(parent, None)
+                else:
+                    self._timestamp_anchors[parent] = previous_anchor
+                return
+        self._update_status()
 
     @staticmethod
     def _line_number_from_label(label: str) -> int:
