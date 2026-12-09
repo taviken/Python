@@ -21,6 +21,26 @@ def test_parse_records_flattens_json_and_python_dicts_and_collects_source_lines(
     }
 
 
+def test_parse_records_handles_timestamped_data_entries():
+    records = parse_records(
+        '{"timestamp": "2026-12-08 20:00:14.665549", '
+        '"data": {"id": 12345, "payload": "foobar"}}\n'
+        '{"timestamp": "2026-12-08 20:00:15.665549", '
+        '"data": {"id": 67890, "payload": "fizzbuzz"}}'
+    )
+
+    assert records[0].fields == {
+        "timestamp": "2026-12-08 20:00:14.665549",
+        "data.id": 12345,
+        "data.payload": "foobar",
+    }
+    assert records[1].fields == {
+        "timestamp": "2026-12-08 20:00:15.665549",
+        "data.id": 67890,
+        "data.payload": "fizzbuzz",
+    }
+
+
 def test_flatten_dict_preserves_empty_dicts_and_lists_as_values():
     assert flatten_dict({"empty": {}, "items": [1, 2]}) == {
         "empty": {},
