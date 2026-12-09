@@ -10,6 +10,7 @@ from .data import (
     copied_key_name,
     matching_keys,
     parse_edited_value,
+    parse_key_filter_query,
     parse_records,
     record_matches_key_filter,
     rename_flattened_key,
@@ -142,7 +143,9 @@ class NestedDictViewer:
 
         key_search = ttk.Frame(source_panel, style="Panel.TFrame")
         key_search.pack(fill="x", pady=(0, 8))
-        ttk.Label(key_search, text="Find key:").pack(side="left")
+        ttk.Label(
+            key_search, text="Find key (use = or !=, then value):"
+        ).pack(side="left")
         self.key_query_var = tk.StringVar()
         self.key_query_entry = ttk.Entry(
             key_search, textvariable=self.key_query_var
@@ -152,7 +155,7 @@ class NestedDictViewer:
         self.key_query_entry.bind("<Down>", self._move_key_suggestion_down)
         self.key_query_entry.bind("<Up>", self._move_key_suggestion_up)
         self.key_query_entry.bind("<Tab>", self._complete_key_suggestion)
-        self.key_query_entry.bind("<Return>", self._complete_key_suggestion)
+        self.key_query_entry.bind("<Return>", self._handle_key_query_enter)
         self.key_query_entry.bind("<Escape>", self._hide_key_suggestions)
 
         self.key_suggestions_frame = ttk.Frame(source_panel, style="Panel.TFrame")
@@ -401,12 +404,22 @@ class NestedDictViewer:
                 )
 
     def _on_key_query_changed(self, *_args: str) -> None:
+        if self._active_key_filter is not None:
+            self._active_key_filter = None
+            if hasattr(self, "source_tree"):
+                self._refresh_source_tree()
+                self._update_status()
+
         query = self.key_query_var.get().strip().casefold()
         if not query:
             self._active_key_filter = None
             if hasattr(self, "source_tree"):
                 self._refresh_source_tree()
                 self._update_status()
+            self._hide_key_suggestions()
+            return
+
+        if parse_key_filter_query(self.key_query_var.get()) is not None:
             self._hide_key_suggestions()
             return
         if (
@@ -471,69 +484,29 @@ class NestedDictViewer:
         self._active_key_filter = None
         self._refresh_source_tree()
         self._update_status()
-        self.key_query_var.set(key)
+        self.key_query_var.set(f"{key} = ")
         self._hide_key_suggestions()
         self.key_query_entry.icursor(tk.END)
-        self._prompt_key_filter(key)
         return "break"
 
-    def _prompt_key_filter(self, key: str) -> None:
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Filter dictionary instances")
-        dialog.configure(bg=BACKGROUND)
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-
-        body = ttk.Frame(dialog, padding=16)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text=f"Filter key: {key}", font=("", 10, "bold")).pack(
-            anchor="w", pady=(0, 10)
-        )
-
-        operator_var = tk.StringVar(value="==")
-        options = ttk.Frame(body)
-        options.pack(fill="x", pady=(0, 10))
-        ttk.Radiobutton(
-            options, text="Equal to", variable=operator_var, value="=="
-        ).pack(side="left")
-        ttk.Radiobutton(
-            options, text="Not equal to", variable=operator_var, value="!="
-        ).pack(side="left", padx=(12, 0))
-
-        ttk.Label(body, text="Value (JSON/Python literal or plain text)").pack(
-            anchor="w", pady=(0, 4)
-        )
-        value_entry = ttk.Entry(body, width=42)
-        value_entry.pack(fill="x")
-
-        result: list[tuple[str, object]] = []
-
-        def apply_filter(_event: tk.Event | None = None) -> str:
-            result.append((operator_var.get(), parse_edited_value(value_entry.get())))
-            dialog.destroy()
+    def _handle_key_query_enter(self, event: tk.Event) -> str:
+        query = self.key_query_var.get()
+        expression = parse_key_filter_query(query)
+        if expression is None:
+            self._complete_key_suggestion(event)
             return "break"
 
-        def cancel_filter(_event: tk.Event | None = None) -> str:
-            dialog.destroy()
+        key, operator, value_text = expression
+        if key not in self._all_source_keys:
+            self._hide_key_suggestions()
             return "break"
 
-        buttons = ttk.Frame(body)
-        buttons.pack(fill="x", pady=(14, 0))
-        ttk.Button(buttons, text="Cancel", command=cancel_filter).pack(side="right")
-        ttk.Button(buttons, text="Apply", command=apply_filter).pack(
-            side="right", padx=(0, 8)
-        )
-        dialog.bind("<Return>", apply_filter)
-        dialog.bind("<Escape>", cancel_filter)
-        dialog.grab_set()
-        value_entry.focus_set()
-        dialog.wait_window()
-
-        if result:
-            operator, expected = result[0]
-            self._active_key_filter = (key, operator, expected)
-            self._refresh_source_tree()
-            self._update_status()
+        expected = parse_edited_value(value_text)
+        self._active_key_filter = (key, operator, expected)
+        self._hide_key_suggestions()
+        self._refresh_source_tree()
+        self._update_status()
+        return "break"
 
     def _hide_key_suggestions(self, _event: tk.Event | None = None) -> str:
         if hasattr(self, "key_suggestions_frame"):
@@ -1220,7 +1193,8 @@ class NestedDictViewer:
         filter_hint = ""
         if self._active_key_filter is not None:
             key, operator, value = self._active_key_filter
-            filter_hint = f" · Filter: {key} {operator} {value!r}"
+            display_operator = "=" if operator == "==" else operator
+            filter_hint = f" · Filter: {key} {display_operator} {value!r}"
         timestamp_hint = (
             " · Timestamps start at the first copied record"
             if self._timestamp_origin is not None

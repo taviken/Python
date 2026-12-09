@@ -1,6 +1,7 @@
 import ast
 import json
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -84,6 +85,16 @@ def matching_keys(keys: set[str], query: str) -> list[str]:
     if not normalized_query:
         return []
     return sorted(key for key in keys if normalized_query in key.casefold())
+
+
+def parse_key_filter_query(query: str) -> tuple[str, str, str] | None:
+    match = re.fullmatch(r"\s*(.*?)\s*(!=|=)\s*(.*?)\s*", query)
+    if not match:
+        return None
+    key, operator, value = match.groups()
+    if not key:
+        return None
+    return key, "==" if operator == "=" else "!=", value
 
 
 def record_matches_key_filter(

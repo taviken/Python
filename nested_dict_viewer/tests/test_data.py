@@ -8,6 +8,7 @@ from nested_dict_viewer.data import (
     flatten_dict,
     matching_keys,
     parse_edited_value,
+    parse_key_filter_query,
     parse_records,
     record_matches_key_filter,
     rename_flattened_key,
@@ -133,6 +134,23 @@ def test_record_matches_key_filter(operator, expected, matches):
 
 def test_record_matches_key_filter_excludes_records_missing_key():
     assert not record_matches_key_filter({}, "data.id", "!=", 42)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("data.id = 42", ("data.id", "==", "42")),
+        ("payload != foobar", ("payload", "!=", "foobar")),
+        ("timestamp = ", ("timestamp", "==", "")),
+    ],
+)
+def test_parse_key_filter_query(query, expected):
+    assert parse_key_filter_query(query) == expected
+
+
+@pytest.mark.parametrize("query", ["", "data.id", "= 42"])
+def test_parse_key_filter_query_requires_key_and_operator(query):
+    assert parse_key_filter_query(query) is None
 
 
 def test_rename_flattened_key_updates_key_without_mutating_original():
