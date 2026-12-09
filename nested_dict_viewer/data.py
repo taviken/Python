@@ -103,6 +103,7 @@ def resequence_timestamps(
     records: list[dict[str, object]],
     delta_seconds: float,
     origin: datetime | None = None,
+    anchors: list[datetime | None] | None = None,
 ) -> datetime | None:
     if not records:
         return origin
@@ -114,6 +115,10 @@ def resequence_timestamps(
         raise ValueError("every copied record must have a timestamp")
     if not math.isfinite(delta_seconds) or delta_seconds < 0:
         raise ValueError("timestamp delta must be a finite, non-negative number")
+    if anchors is None:
+        anchors = [None] * len(records)
+    if len(anchors) != len(records):
+        raise ValueError("timestamp anchors must match the copied records")
 
     if origin is None:
         first_timestamp = records[0][TIMESTAMP_KEY]
@@ -124,11 +129,20 @@ def resequence_timestamps(
         except ValueError as error:
             raise ValueError("the first record timestamp is not a valid ISO date-time") from error
 
+    timestamps = []
+    current_time = origin
     try:
-        timestamps = [
-            (origin + timedelta(seconds=delta_seconds * index)).isoformat(sep=" ")
-            for index in range(len(records))
-        ]
+        for index, (record, anchor) in enumerate(zip(records, anchors)):
+            if anchor is not None:
+                current_time = anchor
+                timestamp = record[TIMESTAMP_KEY]
+                if not isinstance(timestamp, str):
+                    raise ValueError("anchored timestamps must be date-time strings")
+            else:
+                timestamp = current_time.isoformat(sep=" ")
+            timestamps.append(timestamp)
+            if index < len(records) - 1:
+                current_time += timedelta(seconds=delta_seconds)
     except OverflowError as error:
         raise ValueError("timestamp delta is too large") from error
 

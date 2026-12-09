@@ -30,6 +30,7 @@ class NestedDictViewer:
 
         self._source_records: dict[str, tuple[int, Record]] = {}
         self._copied_fields: dict[str, dict[str, object]] = {}
+        self._timestamp_anchors: dict[str, datetime] = {}
         self._timestamp_origin: datetime | None = None
         self._drag_item: str | None = None
         self._active_value_editor: tk.Entry | None = None
@@ -269,6 +270,7 @@ class NestedDictViewer:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._source_records.clear()
         self._copied_fields.clear()
+        self._timestamp_anchors.clear()
         self._timestamp_origin = None
 
         for index, record in enumerate(records, start=1):
@@ -334,6 +336,7 @@ class NestedDictViewer:
         for parent in selected_records:
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
+            self._timestamp_anchors.pop(parent, None)
         if not self.copied_tree.get_children():
             self._timestamp_origin = None
         self._resequence_copied_timestamps()
@@ -342,6 +345,7 @@ class NestedDictViewer:
     def _clear_copied_records(self) -> None:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._copied_fields.clear()
+        self._timestamp_anchors.clear()
         self._timestamp_origin = None
         self._update_status()
 
@@ -357,6 +361,7 @@ class NestedDictViewer:
                 records,
                 delta_seconds,
                 self._timestamp_origin,
+                [self._timestamp_anchors.get(item) for item in items],
             )
         except (ValueError, OverflowError) as error:
             messagebox.showerror(
@@ -434,16 +439,16 @@ class NestedDictViewer:
             values = list(tree.item(item, "values"))
             if len(values) >= 2:
                 edited_value = parse_edited_value(editor.get())
-                values[1] = repr(edited_value)
-                tree.item(item, values=values)
-                self._store_edited_value(tree, item, values[0], edited_value)
+                if self._store_edited_value(tree, item, values[0], edited_value):
+                    values[1] = repr(edited_value)
+                    tree.item(item, values=values)
 
         editor.destroy()
         return "break"
 
     def _store_edited_value(
         self, tree: ttk.Treeview, item: str, key: str, value: object
-    ) -> None:
+    ) -> bool:
         parent = tree.parent(item)
         if tree is self.source_tree:
             source_record = self._source_records.get(parent)
@@ -452,11 +457,27 @@ class NestedDictViewer:
         elif tree is self.copied_tree:
             copied_fields = self._copied_fields.get(parent)
             if copied_fields is not None:
+                if key == TIMESTAMP_KEY:
+                    if not isinstance(value, str):
+                        messagebox.showerror(
+                            "Invalid timestamp",
+                            "Enter the timestamp as an ISO date-time string.",
+                            parent=self.root,
+                        )
+                        return False
+                    try:
+                        self._timestamp_anchors[parent] = datetime.fromisoformat(value)
+                    except ValueError:
+                        messagebox.showerror(
+                            "Invalid timestamp",
+                            "Enter the timestamp as an ISO date-time string.",
+                            parent=self.root,
+                        )
+                        return False
                 copied_fields[key] = value
                 if key == TIMESTAMP_KEY:
-                    if self.copied_tree.get_children()[0] == parent:
-                        self._timestamp_origin = None
                     self._resequence_copied_timestamps()
+        return True
 
     def _start_reorder(self, event: tk.Event) -> None:
         item = self.copied_tree.identify_row(event.y)

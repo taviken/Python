@@ -118,6 +118,26 @@ def test_resequence_timestamps_tracks_order_and_uses_fixed_origin():
     ]
 
 
+def test_resequence_timestamps_preserves_manual_anchor_and_updates_following_records():
+    records = [
+        {"timestamp": "2026-12-08 20:00:14.665549"},
+        {"timestamp": "2026-12-08 20:00:14.765549"},
+        {"timestamp": "2026-12-08 20:00:14.865549"},
+    ]
+    origin = datetime.fromisoformat(records[0]["timestamp"])
+    edited_timestamp = "2026-12-08 20:01:00.123456"
+    records[1]["timestamp"] = edited_timestamp
+    anchors = [None, datetime.fromisoformat(edited_timestamp), None]
+
+    resequence_timestamps(records, 0.1, origin, anchors)
+
+    assert [record["timestamp"] for record in records] == [
+        "2026-12-08 20:00:14.665549",
+        edited_timestamp,
+        "2026-12-08 20:01:00.223456",
+    ]
+
+
 def test_resequence_timestamps_leaves_records_without_timestamps_unchanged():
     records = [{"id": 1}, {"id": 2}]
 
