@@ -86,6 +86,21 @@ def matching_keys(keys: set[str], query: str) -> list[str]:
     return sorted(key for key in keys if normalized_query in key.casefold())
 
 
+def record_matches_key_filter(
+    fields: dict[str, object],
+    key: str,
+    operator: str,
+    expected: object,
+) -> bool:
+    if key not in fields:
+        return False
+    if operator == "==":
+        return fields[key] == expected
+    if operator == "!=":
+        return fields[key] != expected
+    raise ValueError(f"unsupported filter operator: {operator}")
+
+
 def rename_flattened_key(
     fields: dict[str, object], old_key: str, new_key: str
 ) -> dict[str, object]:

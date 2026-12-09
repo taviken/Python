@@ -11,6 +11,7 @@ from .data import (
     matching_keys,
     parse_edited_value,
     parse_records,
+    record_matches_key_filter,
     rename_flattened_key,
     resequence_timestamps,
     serialize_records,
@@ -36,7 +37,7 @@ class NestedDictViewer:
         self._source_records: dict[str, tuple[int, Record]] = {}
         self._loaded_records: list[tuple[int, Record]] = []
         self._all_source_keys: set[str] = set()
-        self._active_key_filter: str | None = None
+        self._active_key_filter: tuple[str, str, object] | None = None
         self._copied_fields: dict[str, dict[str, object]] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
         self._record_clipboard: tuple[str, int, dict[str, object]] | None = None
@@ -379,11 +380,12 @@ class NestedDictViewer:
         self.source_tree.delete(*self.source_tree.get_children())
         self._source_records.clear()
         for index, record in self._loaded_records:
-            if (
-                self._active_key_filter is not None
-                and self._active_key_filter not in record.fields
-            ):
-                continue
+            if self._active_key_filter is not None:
+                key, operator, expected = self._active_key_filter
+                if not record_matches_key_filter(
+                    record.fields, key, operator, expected
+                ):
+                    continue
             parent = self.source_tree.insert(
                 "",
                 "end",
@@ -404,8 +406,16 @@ class NestedDictViewer:
             self._active_key_filter = None
             if hasattr(self, "source_tree"):
                 self._refresh_source_tree()
+                self._update_status()
             self._hide_key_suggestions()
             return
+        if (
+            self._active_key_filter is not None
+            and query != self._active_key_filter[0].casefold()
+        ):
+            self._active_key_filter = None
+            self._refresh_source_tree()
+            self._update_status()
 
         matches = matching_keys(self._all_source_keys, query)
         self.key_suggestions.delete(0, tk.END)
@@ -458,12 +468,72 @@ class NestedDictViewer:
                 0,
             )
         key = self.key_suggestions.get(index)
-        self._active_key_filter = key
+        self._active_key_filter = None
+        self._refresh_source_tree()
+        self._update_status()
         self.key_query_var.set(key)
         self._hide_key_suggestions()
-        self._refresh_source_tree()
         self.key_query_entry.icursor(tk.END)
+        self._prompt_key_filter(key)
         return "break"
+
+    def _prompt_key_filter(self, key: str) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Filter dictionary instances")
+        dialog.configure(bg=BACKGROUND)
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Filter key: {key}", font=("", 10, "bold")).pack(
+            anchor="w", pady=(0, 10)
+        )
+
+        operator_var = tk.StringVar(value="==")
+        options = ttk.Frame(body)
+        options.pack(fill="x", pady=(0, 10))
+        ttk.Radiobutton(
+            options, text="Equal to", variable=operator_var, value="=="
+        ).pack(side="left")
+        ttk.Radiobutton(
+            options, text="Not equal to", variable=operator_var, value="!="
+        ).pack(side="left", padx=(12, 0))
+
+        ttk.Label(body, text="Value (JSON/Python literal or plain text)").pack(
+            anchor="w", pady=(0, 4)
+        )
+        value_entry = ttk.Entry(body, width=42)
+        value_entry.pack(fill="x")
+
+        result: list[tuple[str, object]] = []
+
+        def apply_filter(_event: tk.Event | None = None) -> str:
+            result.append((operator_var.get(), parse_edited_value(value_entry.get())))
+            dialog.destroy()
+            return "break"
+
+        def cancel_filter(_event: tk.Event | None = None) -> str:
+            dialog.destroy()
+            return "break"
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(14, 0))
+        ttk.Button(buttons, text="Cancel", command=cancel_filter).pack(side="right")
+        ttk.Button(buttons, text="Apply", command=apply_filter).pack(
+            side="right", padx=(0, 8)
+        )
+        dialog.bind("<Return>", apply_filter)
+        dialog.bind("<Escape>", cancel_filter)
+        dialog.grab_set()
+        value_entry.focus_set()
+        dialog.wait_window()
+
+        if result:
+            operator, expected = result[0]
+            self._active_key_filter = (key, operator, expected)
+            self._refresh_source_tree()
+            self._update_status()
 
     def _hide_key_suggestions(self, _event: tk.Event | None = None) -> str:
         if hasattr(self, "key_suggestions_frame"):
@@ -1147,6 +1217,10 @@ class NestedDictViewer:
     def _update_status(self) -> None:
         record_count = len(self._source_records)
         copied_count = len(self.copied_tree.get_children())
+        filter_hint = ""
+        if self._active_key_filter is not None:
+            key, operator, value = self._active_key_filter
+            filter_hint = f" · Filter: {key} {operator} {value!r}"
         timestamp_hint = (
             " · Timestamps start at the first copied record"
             if self._timestamp_origin is not None
@@ -1156,6 +1230,7 @@ class NestedDictViewer:
             text=(
                 f"{record_count} dictionaries · {copied_count} copied"
                 " · Double-click a key or value to edit"
+                f"{filter_hint}"
                 f"{timestamp_hint}"
                 " · Select and copy records, then drag to reorder"
             )

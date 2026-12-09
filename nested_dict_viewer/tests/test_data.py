@@ -9,6 +9,7 @@ from nested_dict_viewer.data import (
     matching_keys,
     parse_edited_value,
     parse_records,
+    record_matches_key_filter,
     rename_flattened_key,
     resequence_timestamps,
     serialize_records,
@@ -112,6 +113,26 @@ def test_matching_keys_returns_sorted_case_insensitive_substring_matches():
         "data.id",
         "data.payload",
     ]
+
+
+@pytest.mark.parametrize(
+    ("operator", "expected", "matches"),
+    [
+        ("==", 42, True),
+        ("==", "42", False),
+        ("!=", 7, True),
+        ("!=", 42, False),
+    ],
+)
+def test_record_matches_key_filter(operator, expected, matches):
+    assert (
+        record_matches_key_filter({"data.id": 42}, "data.id", operator, expected)
+        is matches
+    )
+
+
+def test_record_matches_key_filter_excludes_records_missing_key():
+    assert not record_matches_key_filter({}, "data.id", "!=", 42)
 
 
 def test_rename_flattened_key_updates_key_without_mutating_original():
