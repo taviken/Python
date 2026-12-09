@@ -133,7 +133,6 @@ class NestedDictViewer:
             command=lambda: self._set_tree_expanded(self.source_tree, False),
         ).pack(side="left", padx=(8, 0))
         self.source_tree = self._create_record_tree(source_panel, selectmode="extended")
-        self.source_tree.bind("<Double-1>", self._begin_value_edit)
         self.source_tree.bind("<Button-3>", self._show_record_context_menu)
 
         copied_header = ttk.Frame(copied_panel, style="Panel.TFrame")
@@ -362,7 +361,7 @@ class NestedDictViewer:
         added_items = []
         for index, record in selected:
             parent = self._insert_record(self.copied_tree, index, record)
-            self._copied_fields[parent] = dict(record.fields)
+            self._copied_fields[parent] = deepcopy(record.fields)
             added_items.append(parent)
         if not self._resequence_copied_timestamps():
             for item in added_items:
@@ -387,7 +386,7 @@ class NestedDictViewer:
             activebackground="#39445c",
             activeforeground=FOREGROUND,
         )
-        if record_item:
+        if record_item and tree is self.copied_tree:
             menu.add_command(
                 label="Add key/value pair…",
                 command=lambda: self._prompt_add_field_pair(tree, record_item),
@@ -397,10 +396,11 @@ class NestedDictViewer:
                 label="Copy key/value pair",
                 command=lambda: self._copy_field_pair(tree, field_item),
             )
-            menu.add_command(
-                label="Delete key/value pair",
-                command=lambda: self._delete_field_pair(tree, field_item),
-            )
+            if tree is self.copied_tree:
+                menu.add_command(
+                    label="Delete key/value pair",
+                    command=lambda: self._delete_field_pair(tree, field_item),
+                )
         if record_item:
             menu.add_command(
                 label="Copy record",
@@ -420,7 +420,7 @@ class NestedDictViewer:
             command=lambda: self._paste_record(paste_target),
             state="normal" if self._record_clipboard else "disabled",
         )
-        if record_item:
+        if record_item and tree is self.copied_tree:
             menu.add_command(
                 label="Paste key/value pair",
                 command=lambda: self._paste_field_pair(tree, record_item),
@@ -465,6 +465,8 @@ class NestedDictViewer:
             self._field_clipboard = (key, deepcopy(fields[key]))
 
     def _prompt_add_field_pair(self, tree: ttk.Treeview, parent: str) -> None:
+        if tree is not self.copied_tree:
+            return
         key = simpledialog.askstring(
             "Add key/value pair",
             "Key (use dots for nested paths):",
@@ -494,7 +496,7 @@ class NestedDictViewer:
         return bool(key) and all(part.strip() for part in key.split("."))
 
     def _paste_field_pair(self, tree: ttk.Treeview, parent: str) -> None:
-        if not self._field_clipboard:
+        if tree is not self.copied_tree or not self._field_clipboard:
             return
         key, value = self._field_clipboard
         fields = self._get_record_fields(tree, parent)
@@ -509,6 +511,8 @@ class NestedDictViewer:
         self._write_field_pair(tree, parent, key, deepcopy(value))
 
     def _delete_field_pair(self, tree: ttk.Treeview, item: str) -> None:
+        if tree is not self.copied_tree:
+            return
         parent = tree.parent(item)
         values = tree.item(item, "values")
         if not parent or not values:
@@ -549,6 +553,8 @@ class NestedDictViewer:
     def _write_field_pair(
         self, tree: ttk.Treeview, parent: str, key: str, value: object
     ) -> None:
+        if tree is not self.copied_tree:
+            return
         if not self._valid_flattened_key(key):
             messagebox.showerror("Invalid key", "The key cannot be empty.", parent=self.root)
             return
@@ -744,6 +750,8 @@ class NestedDictViewer:
 
     def _begin_value_edit(self, event: tk.Event) -> None:
         tree = event.widget
+        if tree is not self.copied_tree:
+            return
         item = tree.identify_row(event.y)
         if (
             tree.identify_column(event.x) != "#2"
@@ -811,12 +819,10 @@ class NestedDictViewer:
     def _store_edited_value(
         self, tree: ttk.Treeview, item: str, key: str, value: object
     ) -> bool:
+        if tree is not self.copied_tree:
+            return False
         parent = tree.parent(item)
-        if tree is self.source_tree:
-            source_record = self._source_records.get(parent)
-            if source_record:
-                source_record[1].fields[key] = value
-        elif tree is self.copied_tree:
+        if tree is self.copied_tree:
             copied_fields = self._copied_fields.get(parent)
             if copied_fields is not None:
                 if key == TIMESTAMP_KEY:
