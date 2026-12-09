@@ -4,10 +4,11 @@ from datetime import datetime
 import pytest
 
 from nested_dict_viewer.data import (
-    flatten_dict,
     copied_key_name,
+    flatten_dict,
     parse_edited_value,
     parse_records,
+    rename_flattened_key,
     resequence_timestamps,
     serialize_records,
 )
@@ -103,6 +104,23 @@ def test_copied_key_name_appends_copy_suffix_without_overwriting():
         "data.id",
         {"data.id", "data.id_copy"},
     ) == "data.id_copy_2"
+
+
+def test_rename_flattened_key_updates_key_without_mutating_original():
+    fields = {"data.id": 12345, "payload": "foobar"}
+
+    renamed = rename_flattened_key(fields, "data.id", "data.code")
+
+    assert renamed == {"data.code": 12345, "payload": "foobar"}
+    assert fields == {"data.id": 12345, "payload": "foobar"}
+
+
+def test_rename_flattened_key_rejects_duplicate_and_conflicting_paths():
+    fields = {"data.id": 12345, "data.code": 7}
+    with pytest.raises(ValueError, match="already exists"):
+        rename_flattened_key(fields, "data.id", "data.code")
+    with pytest.raises(ValueError, match="conflicts with another key"):
+        rename_flattened_key({"data.id": 12345, "other": "value"}, "other", "data")
 
 
 def test_resequence_timestamps_tracks_order_and_uses_fixed_origin():

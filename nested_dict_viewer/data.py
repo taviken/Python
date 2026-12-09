@@ -79,6 +79,24 @@ def copied_key_name(key: str, existing_keys: set[str]) -> str:
     return candidate
 
 
+def rename_flattened_key(
+    fields: dict[str, object], old_key: str, new_key: str
+) -> dict[str, object]:
+    if not new_key or any(not part.strip() for part in new_key.split(".")):
+        raise ValueError("key must be non-empty and have no empty path segments")
+    if old_key not in fields:
+        raise ValueError(f"key {old_key!r} does not exist")
+    if new_key != old_key and new_key in fields:
+        raise ValueError(f"key {new_key!r} already exists")
+
+    renamed = {
+        new_key if key == old_key else key: value
+        for key, value in fields.items()
+    }
+    unflatten_dict(renamed)
+    return renamed
+
+
 def unflatten_dict(fields: dict[str, object]) -> dict[str, object]:
     nested: dict[str, object] = {}
     for path, value in fields.items():

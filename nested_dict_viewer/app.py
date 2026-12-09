@@ -10,6 +10,7 @@ from .data import (
     copied_key_name,
     parse_edited_value,
     parse_records,
+    rename_flattened_key,
     resequence_timestamps,
     serialize_records,
     unflatten_dict,
@@ -750,15 +751,13 @@ class NestedDictViewer:
         if tree is not self.copied_tree:
             return
         item = tree.identify_row(event.y)
-        if (
-            tree.identify_column(event.x) != "#2"
-            or not item
-            or not tree.parent(item)
-        ):
+        column = tree.identify_column(event.x)
+        if column not in {"#1", "#2"} or not item or not tree.parent(item):
             return
 
         values = list(tree.item(item, "values"))
-        bounds = tree.bbox(item, "#2")
+        value_index = int(column[1:]) - 1
+        bounds = tree.bbox(item, column)
         if len(values) < 2 or not bounds:
             return
 
@@ -772,20 +771,26 @@ class NestedDictViewer:
             borderwidth=1,
         )
         self._active_value_editor = editor
-        editor.insert(0, values[1])
+        editor.insert(0, values[value_index])
         editor.select_range(0, tk.END)
         editor.place(x=bounds[0], y=bounds[1], width=bounds[2], height=bounds[3])
         editor.bind(
             "<Return>",
-            lambda _event: self._finish_value_edit(tree, item, editor, commit=True),
+            lambda _event: self._finish_value_edit(
+                tree, item, editor, column, commit=True
+            ),
         )
         editor.bind(
             "<Escape>",
-            lambda _event: self._finish_value_edit(tree, item, editor, commit=False),
+            lambda _event: self._finish_value_edit(
+                tree, item, editor, column, commit=False
+            ),
         )
         editor.bind(
             "<FocusOut>",
-            lambda _event: self._finish_value_edit(tree, item, editor, commit=True),
+            lambda _event: self._finish_value_edit(
+                tree, item, editor, column, commit=True
+            ),
         )
         editor.focus_set()
         return "break"
@@ -795,6 +800,7 @@ class NestedDictViewer:
         tree: ttk.Treeview,
         item: str,
         editor: tk.Entry,
+        column: str,
         *,
         commit: bool,
     ) -> str:
@@ -805,13 +811,97 @@ class NestedDictViewer:
         if commit and tree.exists(item):
             values = list(tree.item(item, "values"))
             if len(values) >= 2:
-                edited_value = parse_edited_value(editor.get())
-                if self._store_edited_value(tree, item, values[0], edited_value):
-                    values[1] = repr(edited_value)
-                    tree.item(item, values=values)
+                if column == "#1":
+                    new_key = editor.get()
+                    if self._store_edited_key(tree, item, values[0], new_key):
+                        values[0] = new_key
+                        tree.item(item, values=values)
+                else:
+                    edited_value = parse_edited_value(editor.get())
+                    if self._store_edited_value(tree, item, values[0], edited_value):
+                        values[1] = repr(edited_value)
+                        tree.item(item, values=values)
 
         editor.destroy()
         return "break"
+
+    def _store_edited_key(
+        self, tree: ttk.Treeview, item: str, old_key: str, new_key: str
+    ) -> bool:
+        if tree is not self.copied_tree:
+            return False
+        parent = tree.parent(item)
+        fields = self._copied_fields.get(parent)
+        if fields is None:
+            return False
+        if new_key == old_key:
+            return True
+
+        try:
+            renamed_fields = rename_flattened_key(fields, old_key, new_key)
+        except ValueError as error:
+            if "already exists" in str(error):
+                messagebox.showwarning(
+                    "Key already exists",
+                    str(error),
+                    parent=self.root,
+                )
+            else:
+                messagebox.showerror("Invalid key", str(error), parent=self.root)
+            return False
+
+        timestamp_changed = old_key == TIMESTAMP_KEY or new_key == TIMESTAMP_KEY
+        if timestamp_changed and len(self.copied_tree.get_children()) > 1:
+            messagebox.showwarning(
+                "Timestamp key cannot be renamed",
+                "Copied records must keep a timestamp on every record.",
+                parent=self.root,
+            )
+            return False
+
+        timestamp_anchor: datetime | None = None
+        if new_key == TIMESTAMP_KEY:
+            timestamp_value = renamed_fields[new_key]
+            if not isinstance(timestamp_value, str):
+                messagebox.showerror(
+                    "Invalid timestamp",
+                    "The timestamp value must be an ISO date-time string.",
+                    parent=self.root,
+                )
+                return False
+            try:
+                timestamp_anchor = datetime.fromisoformat(timestamp_value)
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid timestamp",
+                    "The timestamp value must be an ISO date-time string.",
+                    parent=self.root,
+                )
+                return False
+
+        previous_origin = self._timestamp_origin
+        previous_anchor = self._timestamp_anchors.get(parent)
+        previous_fields = dict(fields)
+        fields.clear()
+        fields.update(renamed_fields)
+        if old_key == TIMESTAMP_KEY:
+            self._timestamp_anchors.pop(parent, None)
+            self._timestamp_origin = None
+        if new_key == TIMESTAMP_KEY and timestamp_anchor is not None:
+            self._timestamp_anchors[parent] = timestamp_anchor
+
+        if timestamp_changed and not self._resequence_copied_timestamps():
+            fields.clear()
+            fields.update(previous_fields)
+            self._timestamp_origin = previous_origin
+            if previous_anchor is None:
+                self._timestamp_anchors.pop(parent, None)
+            else:
+                self._timestamp_anchors[parent] = previous_anchor
+            return False
+
+        self._update_status()
+        return True
 
     def _store_edited_value(
         self, tree: ttk.Treeview, item: str, key: str, value: object
@@ -941,7 +1031,7 @@ class NestedDictViewer:
         self.status_label.configure(
             text=(
                 f"{record_count} dictionaries · {copied_count} copied"
-                " · Double-click a value to edit"
+                " · Double-click a key or value to edit"
                 f"{timestamp_hint}"
                 " · Select and copy records, then drag to reorder"
             )
