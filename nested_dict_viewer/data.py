@@ -79,6 +79,13 @@ def copied_key_name(key: str, existing_keys: set[str]) -> str:
     return candidate
 
 
+def matching_keys(keys: set[str], query: str) -> list[str]:
+    normalized_query = query.strip().casefold()
+    if not normalized_query:
+        return []
+    return sorted(key for key in keys if normalized_query in key.casefold())
+
+
 def rename_flattened_key(
     fields: dict[str, object], old_key: str, new_key: str
 ) -> dict[str, object]:

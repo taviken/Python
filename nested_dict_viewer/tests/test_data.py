@@ -6,6 +6,7 @@ import pytest
 from nested_dict_viewer.data import (
     copied_key_name,
     flatten_dict,
+    matching_keys,
     parse_edited_value,
     parse_records,
     rename_flattened_key,
@@ -104,6 +105,13 @@ def test_copied_key_name_appends_copy_suffix_without_overwriting():
         "data.id",
         {"data.id", "data.id_copy"},
     ) == "data.id_copy_2"
+
+
+def test_matching_keys_returns_sorted_case_insensitive_substring_matches():
+    assert matching_keys({"data.id", "data.payload", "timestamp"}, "DATA") == [
+        "data.id",
+        "data.payload",
+    ]
 
 
 def test_rename_flattened_key_updates_key_without_mutating_original():

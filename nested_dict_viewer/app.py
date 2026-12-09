@@ -8,6 +8,7 @@ from .data import (
     TIMESTAMP_KEY,
     Record,
     copied_key_name,
+    matching_keys,
     parse_edited_value,
     parse_records,
     rename_flattened_key,
@@ -33,6 +34,9 @@ class NestedDictViewer:
         self.root.configure(bg=BACKGROUND)
 
         self._source_records: dict[str, tuple[int, Record]] = {}
+        self._loaded_records: list[tuple[int, Record]] = []
+        self._all_source_keys: set[str] = set()
+        self._active_key_filter: str | None = None
         self._copied_fields: dict[str, dict[str, object]] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
         self._record_clipboard: tuple[str, int, dict[str, object]] | None = None
@@ -134,6 +138,42 @@ class NestedDictViewer:
             text="Collapse all",
             command=lambda: self._set_tree_expanded(self.source_tree, False),
         ).pack(side="left", padx=(8, 0))
+
+        key_search = ttk.Frame(source_panel, style="Panel.TFrame")
+        key_search.pack(fill="x", pady=(0, 8))
+        ttk.Label(key_search, text="Find key:").pack(side="left")
+        self.key_query_var = tk.StringVar()
+        self.key_query_entry = ttk.Entry(
+            key_search, textvariable=self.key_query_var
+        )
+        self.key_query_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.key_query_var.trace_add("write", self._on_key_query_changed)
+        self.key_query_entry.bind("<Down>", self._move_key_suggestion_down)
+        self.key_query_entry.bind("<Up>", self._move_key_suggestion_up)
+        self.key_query_entry.bind("<Tab>", self._complete_key_suggestion)
+        self.key_query_entry.bind("<Return>", self._complete_key_suggestion)
+        self.key_query_entry.bind("<Escape>", self._hide_key_suggestions)
+
+        self.key_suggestions_frame = ttk.Frame(source_panel, style="Panel.TFrame")
+        self.key_suggestions = tk.Listbox(
+            self.key_suggestions_frame,
+            height=5,
+            bg=PANEL,
+            fg=FOREGROUND,
+            selectbackground="#39445c",
+            selectforeground=FOREGROUND,
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground="#343944",
+            activestyle="none",
+            font=("TkFixedFont", 10),
+            exportselection=False,
+        )
+        self.key_suggestions.pack(fill="x")
+        self.key_suggestions.bind("<ButtonRelease-1>", self._complete_key_suggestion)
+        self.key_suggestions.bind("<Return>", self._complete_key_suggestion)
+        self.key_suggestions.bind("<Tab>", self._complete_key_suggestion)
+
         self.source_tree = self._create_record_tree(source_panel, selectmode="extended")
         self.source_tree.bind("<Button-3>", self._show_record_context_menu)
 
@@ -324,14 +364,26 @@ class NestedDictViewer:
         self._update_status()
 
     def _show_records(self, records: list[Record]) -> None:
-        self.source_tree.delete(*self.source_tree.get_children())
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._source_records.clear()
         self._copied_fields.clear()
         self._timestamp_anchors.clear()
         self._timestamp_origin = None
+        self._loaded_records = list(enumerate(records, start=1))
+        self._all_source_keys = {key for record in records for key in record.fields}
+        self._active_key_filter = None
+        self.key_query_var.set("")
+        self._refresh_source_tree()
 
-        for index, record in enumerate(records, start=1):
+    def _refresh_source_tree(self) -> None:
+        self.source_tree.delete(*self.source_tree.get_children())
+        self._source_records.clear()
+        for index, record in self._loaded_records:
+            if (
+                self._active_key_filter is not None
+                and self._active_key_filter not in record.fields
+            ):
+                continue
             parent = self.source_tree.insert(
                 "",
                 "end",
@@ -345,6 +397,78 @@ class NestedDictViewer:
                     "end",
                     values=(key, repr(value)),
                 )
+
+    def _on_key_query_changed(self, *_args: str) -> None:
+        query = self.key_query_var.get().strip().casefold()
+        if not query:
+            self._active_key_filter = None
+            if hasattr(self, "source_tree"):
+                self._refresh_source_tree()
+            self._hide_key_suggestions()
+            return
+
+        matches = matching_keys(self._all_source_keys, query)
+        self.key_suggestions.delete(0, tk.END)
+        for key in matches:
+            self.key_suggestions.insert(tk.END, key)
+        if matches:
+            self.key_suggestions_frame.pack(
+                fill="x",
+                before=self.source_tree.master,
+                pady=(0, 8),
+            )
+        else:
+            self._hide_key_suggestions()
+
+    def _move_key_suggestion(self, step: int) -> str:
+        count = self.key_suggestions.size()
+        if not count:
+            return "break"
+        selected = self.key_suggestions.curselection()
+        current = selected[0] if selected else (-1 if step > 0 else 0)
+        next_index = (current + step) % count
+        self.key_suggestions.selection_clear(0, tk.END)
+        self.key_suggestions.selection_set(next_index)
+        self.key_suggestions.activate(next_index)
+        self.key_suggestions.see(next_index)
+        return "break"
+
+    def _move_key_suggestion_down(self, _event: tk.Event) -> str:
+        return self._move_key_suggestion(1)
+
+    def _move_key_suggestion_up(self, _event: tk.Event) -> str:
+        return self._move_key_suggestion(-1)
+
+    def _complete_key_suggestion(self, _event: tk.Event | None = None) -> str | None:
+        count = self.key_suggestions.size()
+        if not count:
+            return None
+
+        selected = self.key_suggestions.curselection()
+        if selected:
+            index = selected[0]
+        else:
+            query = self.key_query_var.get().strip().casefold()
+            index = next(
+                (
+                    i
+                    for i in range(count)
+                    if self.key_suggestions.get(i).casefold() == query
+                ),
+                0,
+            )
+        key = self.key_suggestions.get(index)
+        self._active_key_filter = key
+        self.key_query_var.set(key)
+        self._hide_key_suggestions()
+        self._refresh_source_tree()
+        self.key_query_entry.icursor(tk.END)
+        return "break"
+
+    def _hide_key_suggestions(self, _event: tk.Event | None = None) -> str:
+        if hasattr(self, "key_suggestions_frame"):
+            self.key_suggestions_frame.pack_forget()
+        return "break"
 
     def _copy_selected_records(self) -> None:
         selected = sorted(
