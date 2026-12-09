@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 
 TIMESTAMP_KEY = "timestamp"
+PROJECT_FORMAT = "nested-dict-viewer"
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,107 @@ def serialize_records(records: list[dict[str, object]]) -> str:
         for record in records
     ]
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def serialize_project(project: dict[str, object]) -> str:
+    document = {
+        "format": PROJECT_FORMAT,
+        "version": 1,
+        **project,
+    }
+    return json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+
+
+def parse_project(text: str) -> dict[str, object]:
+    try:
+        project = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError("project file is not valid JSON") from error
+
+    if not isinstance(project, dict):
+        raise ValueError("project file must contain a JSON object")
+    if project.get("format") != PROJECT_FORMAT or project.get("version") != 1:
+        raise ValueError("unsupported project file format or version")
+
+    def validate_records(name: str) -> list[dict[str, object]]:
+        records = project.get(name)
+        if not isinstance(records, list):
+            raise ValueError(f"project field {name!r} must be a list")
+        validated = []
+        for index, record in enumerate(records, start=1):
+            if not isinstance(record, dict):
+                raise ValueError(f"{name} entry {index} must be an object")
+            line_number = record.get("line_number")
+            fields = record.get("fields")
+            if type(line_number) is not int or line_number < 0:
+                raise ValueError(f"{name} entry {index} has an invalid line number")
+            if not isinstance(fields, dict) or not all(
+                isinstance(key, str) for key in fields
+            ):
+                raise ValueError(f"{name} entry {index} has invalid fields")
+            unflatten_dict(fields)
+            validated.append({"line_number": line_number, "fields": fields})
+        return validated
+
+    source_records = validate_records("source_records")
+    copied_records = validate_records("copied_records")
+
+    delta = project.get("timestamp_delta_seconds")
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        raise ValueError("project timestamp interval must be a number")
+    delta = float(delta)
+    if not math.isfinite(delta) or delta < 0:
+        raise ValueError("project timestamp interval must be finite and non-negative")
+
+    origin_value = project.get("timestamp_origin")
+    if origin_value is not None and not isinstance(origin_value, str):
+        raise ValueError("project timestamp origin must be a date-time string")
+    if origin_value is not None:
+        try:
+            datetime.fromisoformat(origin_value)
+        except ValueError as error:
+            raise ValueError("project timestamp origin is invalid") from error
+
+    anchors = project.get("timestamp_anchors")
+    if not isinstance(anchors, list) or len(anchors) != len(copied_records):
+        raise ValueError("project timestamp anchors do not match copied records")
+    for anchor in anchors:
+        if anchor is not None:
+            if not isinstance(anchor, str):
+                raise ValueError("project timestamp anchor must be a date-time string")
+            try:
+                datetime.fromisoformat(anchor)
+            except ValueError as error:
+                raise ValueError("project timestamp anchor is invalid") from error
+
+    history = project.get("filter_history")
+    query = project.get("filter_query")
+    active_filter = project.get("active_filter")
+    if not isinstance(history, list) or not all(
+        isinstance(item, str) for item in history
+    ):
+        raise ValueError("project filter history must be a list of strings")
+    if not isinstance(query, str):
+        raise ValueError("project filter query must be a string")
+    if active_filter is not None:
+        if (
+            not isinstance(active_filter, dict)
+            or not isinstance(active_filter.get("key"), str)
+            or active_filter.get("operator") not in {"==", "!="}
+            or "value" not in active_filter
+        ):
+            raise ValueError("project active filter is invalid")
+
+    return {
+        "source_records": source_records,
+        "copied_records": copied_records,
+        "timestamp_delta_seconds": delta,
+        "timestamp_origin": origin_value,
+        "timestamp_anchors": anchors,
+        "filter_history": history,
+        "filter_query": query,
+        "active_filter": active_filter,
+    }
 
 
 def resequence_timestamps(

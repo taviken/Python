@@ -11,10 +11,12 @@ from .data import (
     matching_keys,
     parse_edited_value,
     parse_key_filter_query,
+    parse_project,
     parse_records,
     record_matches_key_filter,
     rename_flattened_key,
     resequence_timestamps,
+    serialize_project,
     serialize_records,
     unflatten_dict,
     update_filter_history,
@@ -42,6 +44,7 @@ class NestedDictViewer:
         self._active_key_filter: tuple[str, str, object] | None = None
         self._filter_history: list[str] = []
         self._copied_fields: dict[str, dict[str, object]] = {}
+        self._copied_line_numbers: dict[str, int] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
         self._record_clipboard: tuple[int, dict[str, object]] | None = None
         self._field_clipboard: tuple[str, object] | None = None
@@ -106,6 +109,12 @@ class NestedDictViewer:
         )
         title.pack(side="left")
         ttk.Button(header, text="Open file…", command=self.open_file).pack(side="right")
+        ttk.Button(
+            header, text="Open project…", command=self.open_project
+        ).pack(side="right", padx=(0, 8))
+        ttk.Button(
+            header, text="Save project…", command=self.save_project
+        ).pack(side="right", padx=(0, 8))
 
         self.path_label = ttk.Label(
             self.root, text="Open a file containing one dictionary per line", style="Muted.TLabel"
@@ -387,6 +396,131 @@ class NestedDictViewer:
         self.path_label.configure(text=str(path))
         self._update_status()
 
+    def save_project(self) -> None:
+        selected = filedialog.asksaveasfilename(
+            title="Save project",
+            defaultextension=".ndvp",
+            filetypes=(
+                ("Nested Dictionary Viewer projects", "*.ndvp"),
+                ("JSON files", "*.json"),
+                ("All files", "*"),
+            ),
+        )
+        if not selected:
+            return
+
+        copied_items = self.copied_tree.get_children()
+        active_filter = None
+        if self._active_key_filter is not None:
+            key, operator, value = self._active_key_filter
+            active_filter = {"key": key, "operator": operator, "value": value}
+        try:
+            project = {
+                "source_records": [
+                    {"line_number": record.line_number, "fields": record.fields}
+                    for _index, record in self._loaded_records
+                ],
+                "copied_records": [
+                    {
+                        "line_number": self._copied_line_numbers.get(item, 0),
+                        "fields": self._copied_fields[item],
+                    }
+                    for item in copied_items
+                ],
+                "timestamp_delta_seconds": float(self.delta_var.get()),
+                "timestamp_origin": (
+                    self._timestamp_origin.isoformat()
+                    if self._timestamp_origin is not None
+                    else None
+                ),
+                "timestamp_anchors": [
+                    (
+                        self._timestamp_anchors[item].isoformat()
+                        if item in self._timestamp_anchors
+                        else None
+                    )
+                    for item in copied_items
+                ],
+                "filter_history": self._filter_history,
+                "filter_query": self.key_query_var.get(),
+                "active_filter": active_filter,
+            }
+            Path(selected).write_text(
+                serialize_project(project),
+                encoding="utf-8",
+            )
+        except (OSError, UnicodeError, TypeError, ValueError) as error:
+            messagebox.showerror("Could not save project", str(error), parent=self.root)
+            return
+
+        messagebox.showinfo(
+            "Project saved",
+            f"Saved project to:\n{selected}",
+            parent=self.root,
+        )
+
+    def open_project(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="Open project",
+            filetypes=(
+                ("Nested Dictionary Viewer projects", "*.ndvp"),
+                ("JSON files", "*.json"),
+                ("All files", "*"),
+            ),
+        )
+        if not selected:
+            return
+
+        try:
+            project = parse_project(Path(selected).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            messagebox.showerror("Could not open project", str(error), parent=self.root)
+            return
+
+        self._restore_project(project)
+        self.path_label.configure(text=f"Project: {selected}")
+        self._update_status()
+
+    def _restore_project(self, project: dict[str, object]) -> None:
+        source_records = [
+            Record(entry["line_number"], entry["fields"])
+            for entry in project["source_records"]
+        ]
+        copied_records = project["copied_records"]
+        self._show_records(source_records)
+
+        for index, entry in enumerate(copied_records, start=1):
+            record = Record(entry["line_number"], deepcopy(entry["fields"]))
+            parent = self._insert_record(self.copied_tree, index, record)
+            self._copied_fields[parent] = record.fields
+            self._copied_line_numbers[parent] = record.line_number
+
+        self.delta_var.set(str(project["timestamp_delta_seconds"]))
+        origin_value = project["timestamp_origin"]
+        self._timestamp_origin = (
+            datetime.fromisoformat(origin_value) if origin_value is not None else None
+        )
+        for item, anchor in zip(
+            self.copied_tree.get_children(),
+            project["timestamp_anchors"],
+        ):
+            if anchor is not None:
+                self._timestamp_anchors[item] = datetime.fromisoformat(anchor)
+
+        self._filter_history = list(project["filter_history"])
+        self.key_query_var.set(project["filter_query"])
+        active_filter = project["active_filter"]
+        if (
+            active_filter is not None
+            and active_filter["key"] in self._all_source_keys
+        ):
+            self._active_key_filter = (
+                active_filter["key"],
+                active_filter["operator"],
+                active_filter["value"],
+            )
+        self._refresh_source_tree()
+
     def _renumber_copied_records(self) -> None:
         for index, item in enumerate(self.copied_tree.get_children(), start=1):
             self.copied_tree.item(item, text=str(index))
@@ -395,6 +529,7 @@ class NestedDictViewer:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._source_records.clear()
         self._copied_fields.clear()
+        self._copied_line_numbers.clear()
         self._timestamp_anchors.clear()
         self._timestamp_origin = None
         self._loaded_records = list(enumerate(records, start=1))
@@ -597,11 +732,13 @@ class NestedDictViewer:
         for index, record in selected:
             parent = self._insert_record(self.copied_tree, index, record)
             self._copied_fields[parent] = deepcopy(record.fields)
+            self._copied_line_numbers[parent] = record.line_number
             added_items.append(parent)
         if not self._resequence_copied_timestamps():
             for item in added_items:
                 self.copied_tree.delete(item)
                 self._copied_fields.pop(item, None)
+                self._copied_line_numbers.pop(item, None)
         self._renumber_copied_records()
         self._update_status()
 
@@ -683,7 +820,7 @@ class NestedDictViewer:
             fields = self._copied_fields.get(item)
             if fields is None:
                 return
-            line_number = 0
+            line_number = self._copied_line_numbers.get(item, 0)
 
         self._record_clipboard = (line_number, deepcopy(fields))
 
@@ -892,9 +1029,11 @@ class NestedDictViewer:
         parent = self._insert_record(self.copied_tree, position + 1, pasted_record)
         self.copied_tree.move(parent, "", position)
         self._copied_fields[parent] = pasted_record.fields
+        self._copied_line_numbers[parent] = line_number
         if not self._resequence_copied_timestamps():
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
+            self._copied_line_numbers.pop(parent, None)
             return
         self._renumber_copied_records()
         self._update_status()
@@ -925,6 +1064,7 @@ class NestedDictViewer:
         for parent in selected_records:
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
+            self._copied_line_numbers.pop(parent, None)
             self._timestamp_anchors.pop(parent, None)
         self._renumber_copied_records()
         if not self.copied_tree.get_children():
@@ -935,6 +1075,7 @@ class NestedDictViewer:
     def _clear_copied_records(self) -> None:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._copied_fields.clear()
+        self._copied_line_numbers.clear()
         self._timestamp_anchors.clear()
         self._timestamp_origin = None
         self._update_status()

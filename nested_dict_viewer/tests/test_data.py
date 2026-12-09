@@ -9,11 +9,13 @@ from nested_dict_viewer.data import (
     matching_keys,
     parse_edited_value,
     parse_key_filter_query,
+    parse_project,
     parse_records,
     record_matches_key_filter,
     rename_flattened_key,
     resequence_timestamps,
     serialize_records,
+    serialize_project,
     update_filter_history,
 )
 
@@ -95,6 +97,30 @@ def test_serialize_records_restores_nested_json_in_input_order():
         },
     ]
     assert output.endswith("\n")
+
+
+def test_project_round_trip_preserves_records_filters_and_timestamp_state():
+    project = {
+        "source_records": [
+            {"line_number": 1, "fields": {"data.id": 42}},
+        ],
+        "copied_records": [
+            {"line_number": 1, "fields": {"data.id": 42}},
+        ],
+        "timestamp_delta_seconds": 0.1,
+        "timestamp_origin": "2026-12-08T20:00:14.665549",
+        "timestamp_anchors": [None],
+        "filter_history": ["data.id = 42"],
+        "filter_query": "data.id = 42",
+        "active_filter": {"key": "data.id", "operator": "==", "value": 42},
+    }
+
+    assert parse_project(serialize_project(project)) == project
+
+
+def test_parse_project_rejects_unknown_format():
+    with pytest.raises(ValueError, match="unsupported project"):
+        parse_project('{"format": "other", "version": 1}')
 
 
 def test_serialize_records_rejects_conflicting_flattened_paths():
