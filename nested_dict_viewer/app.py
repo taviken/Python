@@ -41,7 +41,7 @@ class NestedDictViewer:
         self._active_key_filter: tuple[str, str, object] | None = None
         self._copied_fields: dict[str, dict[str, object]] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
-        self._record_clipboard: tuple[str, int, dict[str, object]] | None = None
+        self._record_clipboard: tuple[int, dict[str, object]] | None = None
         self._field_clipboard: tuple[str, object] | None = None
         self._timestamp_origin: datetime | None = None
         self._drag_item: str | None = None
@@ -379,6 +379,10 @@ class NestedDictViewer:
         self.path_label.configure(text=str(path))
         self._update_status()
 
+    def _renumber_copied_records(self) -> None:
+        for index, item in enumerate(self.copied_tree.get_children(), start=1):
+            self.copied_tree.item(item, text=str(index))
+
     def _show_records(self, records: list[Record]) -> None:
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._source_records.clear()
@@ -404,7 +408,7 @@ class NestedDictViewer:
             parent = self.source_tree.insert(
                 "",
                 "end",
-                text=f"Record {index} · line {record.line_number}",
+                text=str(index),
                 open=False,
             )
             self._source_records[parent] = (index, record)
@@ -548,6 +552,7 @@ class NestedDictViewer:
             for item in added_items:
                 self.copied_tree.delete(item)
                 self._copied_fields.pop(item, None)
+        self._renumber_copied_records()
         self._update_status()
 
     def _show_record_context_menu(self, event: tk.Event) -> str:
@@ -621,18 +626,16 @@ class NestedDictViewer:
             source_record = self._source_records.get(item)
             if source_record is None:
                 return
-            index, record = source_record
-            label = f"Record {index} · line {record.line_number}"
+            _index, record = source_record
             fields = record.fields
             line_number = record.line_number
         else:
             fields = self._copied_fields.get(item)
             if fields is None:
                 return
-            label = self.copied_tree.item(item, "text")
-            line_number = self._line_number_from_label(label)
+            line_number = 0
 
-        self._record_clipboard = (label, line_number, deepcopy(fields))
+        self._record_clipboard = (line_number, deepcopy(fields))
 
     def _copy_field_pair(self, tree: ttk.Treeview, item: str) -> None:
         parent = tree.parent(item)
@@ -811,23 +814,13 @@ class NestedDictViewer:
                 return
         self._update_status()
 
-    @staticmethod
-    def _line_number_from_label(label: str) -> int:
-        marker = "line "
-        if marker in label:
-            try:
-                return int(label.rsplit(marker, 1)[1])
-            except ValueError:
-                pass
-        return 0
-
     def _paste_record(self, before_item: str | None = None) -> None:
         if not self._record_clipboard:
             return
         if not self._resequence_copied_timestamps():
             return
 
-        label, line_number, fields = self._record_clipboard
+        line_number, fields = self._record_clipboard
         existing_items = self.copied_tree.get_children()
         existing_has_timestamp = bool(existing_items) and (
             TIMESTAMP_KEY in self._copied_fields[existing_items[0]]
@@ -853,6 +846,7 @@ class NestedDictViewer:
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
             return
+        self._renumber_copied_records()
         self._update_status()
 
     def _insert_record(
@@ -864,7 +858,7 @@ class NestedDictViewer:
         parent = tree.insert(
             "",
             "end",
-            text=f"Record {index} · line {record.line_number}",
+            text=str(index),
             open=False,
         )
         for key, value in record.fields.items():
@@ -882,6 +876,7 @@ class NestedDictViewer:
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
             self._timestamp_anchors.pop(parent, None)
+        self._renumber_copied_records()
         if not self.copied_tree.get_children():
             self._timestamp_origin = None
         self._resequence_copied_timestamps()
@@ -1197,6 +1192,7 @@ class NestedDictViewer:
         place_after = event.y >= (bounds[0] + bounds[1]) / 2
         position = siblings.index(target) + int(place_after)
         self.copied_tree.move(item, "", position)
+        self._renumber_copied_records()
         self._resequence_copied_timestamps()
 
     def _update_status(self) -> None:
