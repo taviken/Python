@@ -35,6 +35,7 @@ class ViewerSearchMixin:
                     "end",
                     values=(key, repr(value)),
                 )
+        self._sync_tree_expansion_button(self.source_tree)
 
     def _on_key_query_changed(self, *_args: str) -> None:
         if self._active_key_filter is not None:

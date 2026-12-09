@@ -40,6 +40,7 @@ class ViewerClipboardMixin:
                 self.copied_tree.delete(item)
                 self._copied_fields.pop(item, None)
                 self._copied_line_numbers.pop(item, None)
+            self._sync_tree_expansion_button(self.copied_tree)
         self._renumber_copied_records()
         self._update_status()
 
@@ -211,6 +212,7 @@ class ViewerClipboardMixin:
             self.copied_tree.delete(parent)
             self._copied_fields.pop(parent, None)
             self._copied_line_numbers.pop(parent, None)
+            self._sync_tree_expansion_button(self.copied_tree)
             return
         self._renumber_copied_records()
         self._update_status()
@@ -229,6 +231,8 @@ class ViewerClipboardMixin:
         )
         for key, value in record.fields.items():
             tree.insert(parent, "end", values=(key, repr(value)))
+        if tree is self.copied_tree:
+            self._sync_tree_expansion_button(tree)
         return parent
 
     def _remove_selected_records(self) -> None:
@@ -247,6 +251,7 @@ class ViewerClipboardMixin:
         if not self.copied_tree.get_children():
             self._timestamp_origin = None
         self._resequence_copied_timestamps()
+        self._sync_tree_expansion_button(self.copied_tree)
         self._update_status()
 
     def _clear_copied_records(self) -> None:
@@ -255,4 +260,5 @@ class ViewerClipboardMixin:
         self._copied_line_numbers.clear()
         self._timestamp_anchors.clear()
         self._timestamp_origin = None
+        self._sync_tree_expansion_button(self.copied_tree)
         self._update_status()

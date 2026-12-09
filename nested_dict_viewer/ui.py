@@ -93,16 +93,14 @@ class ViewerLayoutMixin:
         ).pack(side="right")
         source_controls = ttk.Frame(source_panel, style="Panel.TFrame")
         source_controls.pack(fill="x", pady=(0, 8))
-        ttk.Button(
+        self.source_expand_button = ttk.Button(
             source_controls,
             text="Expand all",
-            command=lambda: self._set_tree_expanded(self.source_tree, True),
-        ).pack(side="left")
-        ttk.Button(
-            source_controls,
-            text="Collapse all",
-            command=lambda: self._set_tree_expanded(self.source_tree, False),
-        ).pack(side="left", padx=(8, 0))
+            command=lambda: self._toggle_tree_expansion(
+                self.source_tree, self.source_expand_button
+            ),
+        )
+        self.source_expand_button.pack(side="left")
 
         key_search = ttk.Frame(source_panel, style="Panel.TFrame")
         key_search.pack(fill="x", pady=(0, 8))
@@ -185,16 +183,14 @@ class ViewerLayoutMixin:
 
         delta_controls = ttk.Frame(copied_panel, style="Panel.TFrame")
         delta_controls.pack(fill="x", pady=(0, 8))
-        ttk.Button(
+        self.copied_expand_button = ttk.Button(
             delta_controls,
             text="Expand all",
-            command=lambda: self._set_tree_expanded(self.copied_tree, True),
-        ).pack(side="left")
-        ttk.Button(
-            delta_controls,
-            text="Collapse all",
-            command=lambda: self._set_tree_expanded(self.copied_tree, False),
-        ).pack(side="left", padx=(8, 0))
+            command=lambda: self._toggle_tree_expansion(
+                self.copied_tree, self.copied_expand_button
+            ),
+        )
+        self.copied_expand_button.pack(side="left")
         self.delta_var = tk.StringVar(value="0.1")
         delta_spinbox = ttk.Spinbox(
             delta_controls,
@@ -260,6 +256,14 @@ class ViewerLayoutMixin:
             "<<TreeviewSelect>>",
             lambda _event: self._highlight_selected_key_records(tree),
         )
+        tree.bind(
+            "<<TreeviewOpen>>",
+            lambda _event: self._sync_tree_expansion_button(tree),
+        )
+        tree.bind(
+            "<<TreeviewClose>>",
+            lambda _event: self._sync_tree_expansion_button(tree),
+        )
         tree.grid(row=0, column=0, sticky="nsew")
         tree_y_scroll.grid(row=0, column=1, sticky="ns")
         tree_x_scroll.grid(row=1, column=0, sticky="ew")
@@ -271,6 +275,29 @@ class ViewerLayoutMixin:
     def _set_tree_expanded(tree: ttk.Treeview, expanded: bool) -> None:
         for record in tree.get_children():
             tree.item(record, open=expanded)
+
+    def _toggle_tree_expansion(
+        self, tree: ttk.Treeview, button: ttk.Button
+    ) -> None:
+        records = tree.get_children()
+        expanded = bool(records) and all(
+            tree.item(record, "open") for record in records
+        )
+        next_expanded = not expanded
+        self._set_tree_expanded(tree, next_expanded)
+        button.configure(text="Collapse all" if next_expanded else "Expand all")
+
+    def _sync_tree_expansion_button(self, tree: ttk.Treeview) -> None:
+        button = (
+            self.source_expand_button
+            if tree is self.source_tree
+            else self.copied_expand_button
+        )
+        records = tree.get_children()
+        expanded = bool(records) and all(
+            tree.item(record, "open") for record in records
+        )
+        button.configure(text="Collapse all" if expanded else "Expand all")
 
     @staticmethod
     def _highlight_selected_key_records(tree: ttk.Treeview) -> None:
