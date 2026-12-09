@@ -118,6 +118,18 @@ class NestedDictViewer:
             text="Copy selected →",
             command=self._copy_selected_records,
         ).pack(side="right")
+        source_controls = ttk.Frame(source_panel, style="Panel.TFrame")
+        source_controls.pack(fill="x", pady=(0, 8))
+        ttk.Button(
+            source_controls,
+            text="Expand all",
+            command=lambda: self._set_tree_expanded(self.source_tree, True),
+        ).pack(side="left")
+        ttk.Button(
+            source_controls,
+            text="Collapse all",
+            command=lambda: self._set_tree_expanded(self.source_tree, False),
+        ).pack(side="left", padx=(8, 0))
         self.source_tree = self._create_record_tree(source_panel, selectmode="extended")
         self.source_tree.bind("<Double-1>", self._begin_value_edit)
         self.source_tree.bind("<Button-3>", self._show_record_context_menu)
@@ -145,7 +157,16 @@ class NestedDictViewer:
 
         delta_controls = ttk.Frame(copied_panel, style="Panel.TFrame")
         delta_controls.pack(fill="x", pady=(0, 8))
-        ttk.Label(delta_controls, text="Timestamp interval (seconds)").pack(side="left")
+        ttk.Button(
+            delta_controls,
+            text="Expand all",
+            command=lambda: self._set_tree_expanded(self.copied_tree, True),
+        ).pack(side="left")
+        ttk.Button(
+            delta_controls,
+            text="Collapse all",
+            command=lambda: self._set_tree_expanded(self.copied_tree, False),
+        ).pack(side="left", padx=(8, 0))
         self.delta_var = tk.StringVar(value="0.1")
         delta_spinbox = ttk.Spinbox(
             delta_controls,
@@ -156,7 +177,10 @@ class NestedDictViewer:
             textvariable=self.delta_var,
             command=self._apply_timestamp_delta,
         )
-        delta_spinbox.pack(side="left", padx=(8, 0))
+        delta_spinbox.pack(side="right")
+        ttk.Label(delta_controls, text="Timestamp interval (seconds)").pack(
+            side="right", padx=(0, 8)
+        )
         delta_spinbox.bind("<Return>", self._apply_timestamp_delta)
         delta_spinbox.bind("<FocusOut>", self._apply_timestamp_delta)
         self.copied_tree = self._create_record_tree(copied_panel, selectmode="extended")
@@ -251,6 +275,11 @@ class NestedDictViewer:
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
         return tree
+
+    @staticmethod
+    def _set_tree_expanded(tree: ttk.Treeview, expanded: bool) -> None:
+        for record in tree.get_children():
+            tree.item(record, open=expanded)
 
     @staticmethod
     def _highlight_selected_key_records(tree: ttk.Treeview) -> None:
