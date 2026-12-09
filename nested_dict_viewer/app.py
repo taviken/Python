@@ -1,3 +1,4 @@
+from copy import deepcopy
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +32,7 @@ class NestedDictViewer:
         self._source_records: dict[str, tuple[int, Record]] = {}
         self._copied_fields: dict[str, dict[str, object]] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
+        self._record_clipboard: tuple[str, int, dict[str, object]] | None = None
         self._timestamp_origin: datetime | None = None
         self._drag_item: str | None = None
         self._active_value_editor: tk.Entry | None = None
@@ -118,6 +120,7 @@ class NestedDictViewer:
         ).pack(side="right")
         self.source_tree = self._create_record_tree(source_panel, selectmode="extended")
         self.source_tree.bind("<Double-1>", self._begin_value_edit)
+        self.source_tree.bind("<Button-3>", self._show_record_context_menu)
 
         copied_header = ttk.Frame(copied_panel, style="Panel.TFrame")
         copied_header.pack(fill="x", pady=(0, 8))
@@ -161,6 +164,7 @@ class NestedDictViewer:
         self.copied_tree.bind("<B1-Motion>", self._update_drop_indicator)
         self.copied_tree.bind("<ButtonRelease-1>", self._finish_reorder)
         self.copied_tree.bind("<Double-1>", self._begin_value_edit)
+        self.copied_tree.bind("<Button-3>", self._show_record_context_menu)
         self._drop_indicator = tk.Frame(
             self.copied_tree.master,
             bg=ACCENT,
@@ -313,8 +317,116 @@ class NestedDictViewer:
                 self._copied_fields.pop(item, None)
         self._update_status()
 
+    def _show_record_context_menu(self, event: tk.Event) -> str:
+        tree = event.widget
+        item = tree.identify_row(event.y)
+        record_item = item
+        if item:
+            record_item = tree.parent(item) or item
+            tree.selection_set(record_item)
+            tree.focus(record_item)
+
+        menu = tk.Menu(
+            self.root,
+            tearoff=False,
+            bg="#292d37",
+            fg=FOREGROUND,
+            activebackground="#39445c",
+            activeforeground=FOREGROUND,
+        )
+        menu.add_command(
+            label="Copy record",
+            command=lambda: self._copy_record_to_clipboard(tree, record_item),
+            state="normal" if record_item else "disabled",
+        )
+        menu.add_separator()
+        if tree is self.copied_tree:
+            paste_label = "Paste record here" if record_item else "Paste record at end"
+            paste_target = record_item
+        else:
+            paste_label = "Paste into copied records"
+            paste_target = None
+        menu.add_command(
+            label=paste_label,
+            command=lambda: self._paste_record(paste_target),
+            state="normal" if self._record_clipboard else "disabled",
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _copy_record_to_clipboard(self, tree: ttk.Treeview, item: str | None) -> None:
+        if not item:
+            return
+
+        if tree is self.source_tree:
+            source_record = self._source_records.get(item)
+            if source_record is None:
+                return
+            index, record = source_record
+            label = f"Record {index} · line {record.line_number}"
+            fields = record.fields
+            line_number = record.line_number
+        else:
+            fields = self._copied_fields.get(item)
+            if fields is None:
+                return
+            label = self.copied_tree.item(item, "text")
+            line_number = self._line_number_from_label(label)
+
+        self._record_clipboard = (label, line_number, deepcopy(fields))
+
+    @staticmethod
+    def _line_number_from_label(label: str) -> int:
+        marker = "line "
+        if marker in label:
+            try:
+                return int(label.rsplit(marker, 1)[1])
+            except ValueError:
+                pass
+        return 0
+
+    def _paste_record(self, before_item: str | None = None) -> None:
+        if not self._record_clipboard:
+            return
+        if not self._resequence_copied_timestamps():
+            return
+
+        label, line_number, fields = self._record_clipboard
+        existing_items = self.copied_tree.get_children()
+        existing_has_timestamp = bool(existing_items) and (
+            TIMESTAMP_KEY in self._copied_fields[existing_items[0]]
+        )
+        if existing_items and existing_has_timestamp != (TIMESTAMP_KEY in fields):
+            messagebox.showerror(
+                "Could not paste record",
+                "The pasted record must have the same timestamp field as the other copied records.",
+                parent=self.root,
+            )
+            return
+
+        position = (
+            existing_items.index(before_item)
+            if before_item in existing_items
+            else len(existing_items)
+        )
+        pasted_record = Record(line_number=line_number, fields=deepcopy(fields))
+        parent = self._insert_record(self.copied_tree, position + 1, pasted_record)
+        self.copied_tree.move(parent, "", position)
+        self._copied_fields[parent] = pasted_record.fields
+        if not self._resequence_copied_timestamps():
+            self.copied_tree.delete(parent)
+            self._copied_fields.pop(parent, None)
+            return
+        self._update_status()
+
     def _insert_record(
-        self, tree: ttk.Treeview, index: int, record: Record
+        self,
+        tree: ttk.Treeview,
+        index: int,
+        record: Record,
     ) -> str:
         parent = tree.insert(
             "",
