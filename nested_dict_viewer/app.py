@@ -147,8 +147,20 @@ class NestedDictViewer:
             key_search, text="Find key (use = or !=, then value):"
         ).pack(side="left")
         self.key_query_var = tk.StringVar()
-        self.key_query_entry = ttk.Entry(
-            key_search, textvariable=self.key_query_var
+        self.key_query_entry = tk.Entry(
+            key_search,
+            textvariable=self.key_query_var,
+            bg=PANEL,
+            fg=FOREGROUND,
+            insertbackground=ACCENT,
+            insertwidth=2,
+            selectbackground="#39445c",
+            selectforeground=FOREGROUND,
+            relief="solid",
+            borderwidth=1,
+            highlightthickness=1,
+            highlightbackground="#343944",
+            highlightcolor=ACCENT,
         )
         self.key_query_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
         self.key_query_var.trace_add("write", self._on_key_query_changed)
