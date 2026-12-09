@@ -1,6 +1,6 @@
 import pytest
 
-from nested_dict_viewer.data import flatten_dict, parse_records
+from nested_dict_viewer.data import flatten_dict, parse_edited_value, parse_records
 
 
 def test_parse_records_flattens_json_and_python_dicts_and_collects_source_lines():
@@ -46,6 +46,19 @@ def test_flatten_dict_preserves_empty_dicts_and_lists_as_values():
         "empty": {},
         "items": [1, 2],
     }
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("42", 42),
+        ("true", True),
+        ("'updated'", "updated"),
+        ("updated", "updated"),
+    ],
+)
+def test_parse_edited_value_preserves_literals_and_accepts_plain_text(text, expected):
+    assert parse_edited_value(text) == expected
 
 
 @pytest.mark.parametrize(

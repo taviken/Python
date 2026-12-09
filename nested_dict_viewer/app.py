@@ -2,7 +2,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .data import Record, parse_records
+from .data import Record, parse_edited_value, parse_records
 
 
 BACKGROUND = "#17191f"
@@ -21,7 +21,9 @@ class NestedDictViewer:
         self.root.configure(bg=BACKGROUND)
 
         self._source_records: dict[str, tuple[int, Record]] = {}
+        self._copied_fields: dict[str, dict[str, object]] = {}
         self._drag_item: str | None = None
+        self._active_value_editor: tk.Entry | None = None
 
         self._configure_style()
         self._build_layout()
@@ -105,6 +107,7 @@ class NestedDictViewer:
             command=self._copy_selected_records,
         ).pack(side="right")
         self.source_tree = self._create_record_tree(source_panel, selectmode="extended")
+        self.source_tree.bind("<Double-1>", self._begin_value_edit)
 
         copied_header = ttk.Frame(copied_panel, style="Panel.TFrame")
         copied_header.pack(fill="x", pady=(0, 8))
@@ -125,6 +128,7 @@ class NestedDictViewer:
         self.copied_tree.bind("<ButtonPress-1>", self._start_reorder)
         self.copied_tree.bind("<B1-Motion>", self._update_drop_indicator)
         self.copied_tree.bind("<ButtonRelease-1>", self._finish_reorder)
+        self.copied_tree.bind("<Double-1>", self._begin_value_edit)
         self._drop_indicator = tk.Frame(
             self.copied_tree.master,
             bg=ACCENT,
@@ -196,6 +200,7 @@ class NestedDictViewer:
         self.source_tree.delete(*self.source_tree.get_children())
         self.copied_tree.delete(*self.copied_tree.get_children())
         self._source_records.clear()
+        self._copied_fields.clear()
 
         for index, record in enumerate(records, start=1):
             parent = self.source_tree.insert(
@@ -222,7 +227,8 @@ class NestedDictViewer:
             key=lambda entry: entry[0],
         )
         for index, record in selected:
-            self._insert_record(self.copied_tree, index, record)
+            parent = self._insert_record(self.copied_tree, index, record)
+            self._copied_fields[parent] = dict(record.fields)
         self._update_status()
 
     def _insert_record(
@@ -245,11 +251,92 @@ class NestedDictViewer:
         }
         for parent in selected_records:
             self.copied_tree.delete(parent)
+            self._copied_fields.pop(parent, None)
         self._update_status()
 
     def _clear_copied_records(self) -> None:
         self.copied_tree.delete(*self.copied_tree.get_children())
+        self._copied_fields.clear()
         self._update_status()
+
+    def _begin_value_edit(self, event: tk.Event) -> None:
+        tree = event.widget
+        item = tree.identify_row(event.y)
+        if (
+            tree.identify_column(event.x) != "#2"
+            or not item
+            or not tree.parent(item)
+        ):
+            return
+
+        values = list(tree.item(item, "values"))
+        bounds = tree.bbox(item, "#2")
+        if len(values) < 2 or not bounds:
+            return
+
+        editor = tk.Entry(
+            tree,
+            bg=PANEL,
+            fg=FOREGROUND,
+            insertbackground=FOREGROUND,
+            selectbackground="#39445c",
+            relief="solid",
+            borderwidth=1,
+        )
+        self._active_value_editor = editor
+        editor.insert(0, values[1])
+        editor.select_range(0, tk.END)
+        editor.place(x=bounds[0], y=bounds[1], width=bounds[2], height=bounds[3])
+        editor.bind(
+            "<Return>",
+            lambda _event: self._finish_value_edit(tree, item, editor, commit=True),
+        )
+        editor.bind(
+            "<Escape>",
+            lambda _event: self._finish_value_edit(tree, item, editor, commit=False),
+        )
+        editor.bind(
+            "<FocusOut>",
+            lambda _event: self._finish_value_edit(tree, item, editor, commit=True),
+        )
+        editor.focus_set()
+        return "break"
+
+    def _finish_value_edit(
+        self,
+        tree: ttk.Treeview,
+        item: str,
+        editor: tk.Entry,
+        *,
+        commit: bool,
+    ) -> str:
+        if self._active_value_editor is not editor:
+            return "break"
+        self._active_value_editor = None
+
+        if commit and tree.exists(item):
+            values = list(tree.item(item, "values"))
+            if len(values) >= 2:
+                edited_value = parse_edited_value(editor.get())
+                values[1] = repr(edited_value)
+                tree.item(item, values=values)
+                self._store_edited_value(tree, item, values[0], edited_value)
+
+        editor.destroy()
+        return "break"
+
+    def _store_edited_value(
+        self, tree: ttk.Treeview, item: str, key: str, value: object
+    ) -> None:
+        parent = tree.parent(item)
+        if tree is self.source_tree:
+            source_record = self._source_records.get(parent)
+            if source_record:
+                source_record[1].fields[key] = value
+        elif tree is self.copied_tree:
+            copied_fields = self._copied_fields.get(parent)
+            if copied_fields is not None:
+                copied_fields[key] = value
 
     def _start_reorder(self, event: tk.Event) -> None:
         item = self.copied_tree.identify_row(event.y)
@@ -339,6 +426,7 @@ class NestedDictViewer:
         self.status_label.configure(
             text=(
                 f"{record_count} dictionaries · {copied_count} copied"
+                " · Double-click a value to edit"
                 " · Select and copy records, then drag to reorder"
             )
         )

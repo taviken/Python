@@ -53,3 +53,13 @@ def parse_records(text: str) -> list[Record]:
         except ValueError as error:
             raise ValueError(f"Line {line_number}: {error}") from error
     return records
+
+
+def parse_edited_value(text: str) -> object:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            return ast.literal_eval(text)
+        except (SyntaxError, ValueError):
+            return text
