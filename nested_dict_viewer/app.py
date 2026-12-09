@@ -9,6 +9,7 @@ BACKGROUND = "#17191f"
 PANEL = "#20232b"
 FOREGROUND = "#e6e8ed"
 MUTED = "#a3a9b5"
+ACCENT = "#7aa2f7"
 
 
 class NestedDictViewer:
@@ -122,7 +123,15 @@ class NestedDictViewer:
         ).pack(side="right", padx=(0, 8))
         self.copied_tree = self._create_record_tree(copied_panel, selectmode="extended")
         self.copied_tree.bind("<ButtonPress-1>", self._start_reorder)
+        self.copied_tree.bind("<B1-Motion>", self._update_drop_indicator)
         self.copied_tree.bind("<ButtonRelease-1>", self._finish_reorder)
+        self._drop_indicator = tk.Frame(
+            self.copied_tree.master,
+            bg=ACCENT,
+            height=2,
+            borderwidth=0,
+            highlightthickness=0,
+        )
 
         self.status_label = ttk.Label(self.root, text="No file loaded", style="Muted.TLabel")
         self.status_label.pack(anchor="w", padx=20, pady=(0, 12))
@@ -246,12 +255,60 @@ class NestedDictViewer:
         item = self.copied_tree.identify_row(event.y)
         if item and not self.copied_tree.parent(item):
             self._drag_item = item
+            self._update_drop_indicator(event)
         else:
             self._drag_item = None
+            self._hide_drop_indicator()
+
+    def _update_drop_indicator(self, event: tk.Event) -> None:
+        if not self._drag_item:
+            return
+
+        target = self.copied_tree.identify_row(event.y)
+        if target:
+            target = self.copied_tree.parent(target) or target
+            bounds = self._record_bounds(target)
+            if not bounds:
+                self._hide_drop_indicator()
+                return
+            top, bottom = bounds
+            indicator_y = top if event.y < (top + bottom) / 2 else bottom
+        else:
+            records = self.copied_tree.get_children()
+            bounds = self._record_bounds(records[-1]) if records else None
+            indicator_y = bounds[1] if bounds else self.copied_tree.winfo_height() - 2
+
+        tree = self.copied_tree
+        self._drop_indicator.place(
+            x=tree.winfo_x(),
+            y=tree.winfo_y() + indicator_y - 1,
+            width=tree.winfo_width(),
+            height=2,
+        )
+        self._drop_indicator.lift()
+
+    def _record_bounds(self, item: str) -> tuple[int, int] | None:
+        root_bounds = self.copied_tree.bbox(item)
+        if not root_bounds:
+            return None
+
+        last_visible = item
+        while self.copied_tree.item(last_visible, "open"):
+            children = self.copied_tree.get_children(last_visible)
+            if not children:
+                break
+            last_visible = children[-1]
+
+        last_bounds = self.copied_tree.bbox(last_visible) or root_bounds
+        return root_bounds[1], last_bounds[1] + last_bounds[3]
+
+    def _hide_drop_indicator(self) -> None:
+        self._drop_indicator.place_forget()
 
     def _finish_reorder(self, event: tk.Event) -> None:
         item = self._drag_item
         self._drag_item = None
+        self._hide_drop_indicator()
         if not item or not self.copied_tree.exists(item):
             return
 
@@ -269,8 +326,10 @@ class NestedDictViewer:
         if target == item or target not in siblings:
             return
 
-        bounds = self.copied_tree.bbox(target)
-        place_after = bool(bounds and event.y >= bounds[1] + bounds[3] / 2)
+        bounds = self._record_bounds(target)
+        if not bounds:
+            return
+        place_after = event.y >= (bounds[0] + bounds[1]) / 2
         position = siblings.index(target) + int(place_after)
         self.copied_tree.move(item, "", position)
 
