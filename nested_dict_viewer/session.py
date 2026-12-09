@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -11,7 +12,7 @@ from .data import (
     serialize_project,
     serialize_records,
 )
- 
+
 
 class ViewerSessionMixin:
     def save_copied_records(self) -> None:
