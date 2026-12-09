@@ -9,16 +9,18 @@ BACKGROUND = "#17191f"
 PANEL = "#20232b"
 FOREGROUND = "#e6e8ed"
 MUTED = "#a3a9b5"
-ACCENT = "#7aa2f7"
 
 
 class NestedDictViewer:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Nested Dictionary Viewer")
-        self.root.geometry("1050x680")
-        self.root.minsize(720, 440)
+        self.root.geometry("1280x720")
+        self.root.minsize(880, 500)
         self.root.configure(bg=BACKGROUND)
+
+        self._source_records: dict[str, tuple[int, Record]] = {}
+        self._drag_item: str | None = None
 
         self._configure_style()
         self._build_layout()
@@ -86,67 +88,78 @@ class NestedDictViewer:
         content = ttk.Panedwindow(self.root, orient="horizontal")
         content.pack(fill="both", expand=True, padx=20, pady=(0, 12))
 
-        keys_panel = ttk.Frame(content, style="Panel.TFrame", padding=12)
-        records_panel = ttk.Frame(content, style="Panel.TFrame", padding=12)
-        content.add(keys_panel, weight=1)
-        content.add(records_panel, weight=4)
+        source_panel = ttk.Frame(content, style="Panel.TFrame", padding=12)
+        copied_panel = ttk.Frame(content, style="Panel.TFrame", padding=12)
+        content.add(source_panel, weight=1)
+        content.add(copied_panel, weight=1)
 
-        ttk.Label(keys_panel, text="All flattened keys", font=("", 11, "bold")).pack(
-            anchor="w", pady=(0, 8)
-        )
-        key_list_frame = ttk.Frame(keys_panel, style="Panel.TFrame")
-        key_list_frame.pack(fill="both", expand=True)
-        self.key_list = tk.Listbox(
-            key_list_frame,
-            bg=PANEL,
-            fg=FOREGROUND,
-            selectbackground="#39445c",
-            selectforeground=FOREGROUND,
-            borderwidth=0,
-            highlightthickness=0,
-            activestyle="none",
-            font=("TkFixedFont", 10),
-        )
-        key_scroll = ttk.Scrollbar(key_list_frame, orient="vertical", command=self.key_list.yview)
-        self.key_list.configure(yscrollcommand=key_scroll.set)
-        self.key_list.pack(side="left", fill="both", expand=True)
-        key_scroll.pack(side="right", fill="y")
+        source_header = ttk.Frame(source_panel, style="Panel.TFrame")
+        source_header.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            source_header, text="Dictionary instances", font=("", 11, "bold")
+        ).pack(side="left")
+        ttk.Button(
+            source_header,
+            text="Copy selected →",
+            command=self._copy_selected_records,
+        ).pack(side="right")
+        self.source_tree = self._create_record_tree(source_panel, selectmode="extended")
 
-        ttk.Label(records_panel, text="Dictionary instances", font=("", 11, "bold")).pack(
-            anchor="w", pady=(0, 8)
-        )
-        tree_frame = ttk.Frame(records_panel, style="Panel.TFrame")
+        copied_header = ttk.Frame(copied_panel, style="Panel.TFrame")
+        copied_header.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            copied_header, text="Copied records · drag to reorder", font=("", 11, "bold")
+        ).pack(side="left")
+        ttk.Button(
+            copied_header,
+            text="Clear",
+            command=self._clear_copied_records,
+        ).pack(side="right")
+        ttk.Button(
+            copied_header,
+            text="Remove selected",
+            command=self._remove_selected_records,
+        ).pack(side="right", padx=(0, 8))
+        self.copied_tree = self._create_record_tree(copied_panel, selectmode="extended")
+        self.copied_tree.bind("<ButtonPress-1>", self._start_reorder)
+        self.copied_tree.bind("<ButtonRelease-1>", self._finish_reorder)
+
+        self.status_label = ttk.Label(self.root, text="No file loaded", style="Muted.TLabel")
+        self.status_label.pack(anchor="w", padx=20, pady=(0, 12))
+
+    def _create_record_tree(
+        self, parent: ttk.Frame, *, selectmode: str
+    ) -> ttk.Treeview:
+        tree_frame = ttk.Frame(parent, style="Panel.TFrame")
         tree_frame.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(
+        tree = ttk.Treeview(
             tree_frame,
             columns=("key", "value"),
             show="tree headings",
-            selectmode="browse",
+            selectmode=selectmode,
         )
-        self.tree.heading("#0", text="Record")
-        self.tree.heading("key", text="Flattened key")
-        self.tree.heading("value", text="Value")
-        self.tree.column("#0", width=170, minwidth=120, stretch=False)
-        self.tree.column("key", width=230, minwidth=130, stretch=False)
-        self.tree.column("value", width=360, minwidth=150)
+        tree.heading("#0", text="Record")
+        tree.heading("key", text="Flattened key")
+        tree.heading("value", text="Value")
+        tree.column("#0", width=145, minwidth=100, stretch=False)
+        tree.column("key", width=165, minwidth=100, stretch=False)
+        tree.column("value", width=220, minwidth=120)
         tree_y_scroll = ttk.Scrollbar(
-            tree_frame, orient="vertical", command=self.tree.yview
+            tree_frame, orient="vertical", command=tree.yview
         )
         tree_x_scroll = ttk.Scrollbar(
-            tree_frame, orient="horizontal", command=self.tree.xview
+            tree_frame, orient="horizontal", command=tree.xview
         )
-        self.tree.configure(
+        tree.configure(
             yscrollcommand=tree_y_scroll.set,
             xscrollcommand=tree_x_scroll.set,
         )
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        tree.grid(row=0, column=0, sticky="nsew")
         tree_y_scroll.grid(row=0, column=1, sticky="ns")
         tree_x_scroll.grid(row=1, column=0, sticky="ew")
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
-
-        self.status_label = ttk.Label(self.root, text="No file loaded", style="Muted.TLabel")
-        self.status_label.pack(anchor="w", padx=20, pady=(0, 12))
+        return tree
 
     def open_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -168,31 +181,108 @@ class NestedDictViewer:
 
         self._show_records(records)
         self.path_label.configure(text=str(path))
-        key_count = len({key for record in records for key in record.fields})
-        self.status_label.configure(
-            text=f"{len(records)} dictionaries · {key_count} unique flattened keys"
-        )
+        self._update_status()
 
     def _show_records(self, records: list[Record]) -> None:
-        self.key_list.delete(0, tk.END)
-        self.tree.delete(*self.tree.get_children())
-        all_keys = sorted({key for record in records for key in record.fields})
-        for key in all_keys:
-            self.key_list.insert(tk.END, key)
+        self.source_tree.delete(*self.source_tree.get_children())
+        self.copied_tree.delete(*self.copied_tree.get_children())
+        self._source_records.clear()
 
         for index, record in enumerate(records, start=1):
-            parent = self.tree.insert(
+            parent = self.source_tree.insert(
                 "",
                 "end",
                 text=f"Record {index} · line {record.line_number}",
                 open=False,
             )
+            self._source_records[parent] = (index, record)
             for key, value in record.fields.items():
-                self.tree.insert(
+                self.source_tree.insert(
                     parent,
                     "end",
                     values=(key, repr(value)),
                 )
+
+    def _copy_selected_records(self) -> None:
+        selected = sorted(
+            (
+                self._source_records[item]
+                for item in self.source_tree.selection()
+                if item in self._source_records
+            ),
+            key=lambda entry: entry[0],
+        )
+        for index, record in selected:
+            self._insert_record(self.copied_tree, index, record)
+        self._update_status()
+
+    def _insert_record(
+        self, tree: ttk.Treeview, index: int, record: Record
+    ) -> str:
+        parent = tree.insert(
+            "",
+            "end",
+            text=f"Record {index} · line {record.line_number}",
+            open=False,
+        )
+        for key, value in record.fields.items():
+            tree.insert(parent, "end", values=(key, repr(value)))
+        return parent
+
+    def _remove_selected_records(self) -> None:
+        selected_records = {
+            self.copied_tree.parent(item) or item
+            for item in self.copied_tree.selection()
+        }
+        for parent in selected_records:
+            self.copied_tree.delete(parent)
+        self._update_status()
+
+    def _clear_copied_records(self) -> None:
+        self.copied_tree.delete(*self.copied_tree.get_children())
+        self._update_status()
+
+    def _start_reorder(self, event: tk.Event) -> None:
+        item = self.copied_tree.identify_row(event.y)
+        if item and not self.copied_tree.parent(item):
+            self._drag_item = item
+        else:
+            self._drag_item = None
+
+    def _finish_reorder(self, event: tk.Event) -> None:
+        item = self._drag_item
+        self._drag_item = None
+        if not item or not self.copied_tree.exists(item):
+            return
+
+        target = self.copied_tree.identify_row(event.y)
+        if target:
+            target = self.copied_tree.parent(target) or target
+        siblings = [
+            sibling
+            for sibling in self.copied_tree.get_children()
+            if sibling != item
+        ]
+        if not target:
+            self.copied_tree.move(item, "", len(siblings))
+            return
+        if target == item or target not in siblings:
+            return
+
+        bounds = self.copied_tree.bbox(target)
+        place_after = bool(bounds and event.y >= bounds[1] + bounds[3] / 2)
+        position = siblings.index(target) + int(place_after)
+        self.copied_tree.move(item, "", position)
+
+    def _update_status(self) -> None:
+        record_count = len(self._source_records)
+        copied_count = len(self.copied_tree.get_children())
+        self.status_label.configure(
+            text=(
+                f"{record_count} dictionaries · {copied_count} copied"
+                " · Select and copy records, then drag to reorder"
+            )
+        )
 
 
 def main() -> None:
