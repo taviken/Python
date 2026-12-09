@@ -14,6 +14,7 @@ from nested_dict_viewer.data import (
     rename_flattened_key,
     resequence_timestamps,
     serialize_records,
+    update_filter_history,
 )
 
 
@@ -151,6 +152,15 @@ def test_parse_key_filter_query(query, expected):
 @pytest.mark.parametrize("query", ["", "data.id", "= 42"])
 def test_parse_key_filter_query_requires_key_and_operator(query):
     assert parse_key_filter_query(query) is None
+
+
+def test_update_filter_history_moves_recent_query_to_front_and_caps_length():
+    history = [f"key{i} = value" for i in range(10)]
+
+    updated = update_filter_history(history, "key5 = value")
+    assert updated[0] == "key5 = value"
+    assert len(updated) == 10
+    assert updated.count("key5 = value") == 1
 
 
 def test_rename_flattened_key_updates_key_without_mutating_original():

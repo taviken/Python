@@ -17,6 +17,7 @@ from .data import (
     resequence_timestamps,
     serialize_records,
     unflatten_dict,
+    update_filter_history,
 )
 
 
@@ -39,6 +40,7 @@ class NestedDictViewer:
         self._loaded_records: list[tuple[int, Record]] = []
         self._all_source_keys: set[str] = set()
         self._active_key_filter: tuple[str, str, object] | None = None
+        self._filter_history: list[str] = []
         self._copied_fields: dict[str, dict[str, object]] = {}
         self._timestamp_anchors: dict[str, datetime] = {}
         self._record_clipboard: tuple[int, dict[str, object]] | None = None
@@ -146,6 +148,12 @@ class NestedDictViewer:
         ttk.Label(
             key_search, text="Find key (use = or !=, then value):"
         ).pack(side="left")
+        self.filter_history_button = ttk.Button(
+            key_search,
+            text="Recent",
+            command=self._show_filter_history,
+        )
+        self.filter_history_button.pack(side="right")
         self.key_query_var = tk.StringVar()
         self.key_query_entry = tk.Entry(
             key_search,
@@ -512,17 +520,59 @@ class NestedDictViewer:
             self._complete_key_suggestion(event)
             return "break"
 
+        self._apply_filter_query(query, add_to_history=True)
+        return "break"
+
+    def _apply_filter_query(self, query: str, *, add_to_history: bool) -> None:
+        expression = parse_key_filter_query(query)
+        if expression is None:
+            return
         key, operator, value_text = expression
         if key not in self._all_source_keys:
-            self._hide_key_suggestions()
-            return "break"
+            self.status_label.configure(
+                text=f"No flattened key named {key!r} exists in the loaded records"
+            )
+            return
 
         expected = parse_edited_value(value_text)
         self._active_key_filter = (key, operator, expected)
+        if add_to_history:
+            self._filter_history = update_filter_history(
+                self._filter_history, query
+            )
         self._hide_key_suggestions()
         self._refresh_source_tree()
         self._update_status()
-        return "break"
+
+    def _show_filter_history(self) -> None:
+        menu = tk.Menu(
+            self.root,
+            tearoff=False,
+            bg="#292d37",
+            fg=FOREGROUND,
+            activebackground="#39445c",
+            activeforeground=FOREGROUND,
+        )
+        if not self._filter_history:
+            menu.add_command(label="No recent searches", state="disabled")
+        else:
+            for query in self._filter_history:
+                menu.add_command(
+                    label=query,
+                    command=lambda selected=query: self._select_filter_history(selected),
+                )
+        try:
+            menu.tk_popup(
+                self.filter_history_button.winfo_rootx(),
+                self.filter_history_button.winfo_rooty()
+                + self.filter_history_button.winfo_height(),
+            )
+        finally:
+            menu.grab_release()
+
+    def _select_filter_history(self, query: str) -> None:
+        self.key_query_var.set(query)
+        self._apply_filter_query(query, add_to_history=True)
 
     def _hide_key_suggestions(self, _event: tk.Event | None = None) -> str:
         if hasattr(self, "key_suggestions_frame"):

@@ -97,6 +97,16 @@ def parse_key_filter_query(query: str) -> tuple[str, str, str] | None:
     return key, "==" if operator == "=" else "!=", value
 
 
+def update_filter_history(history: list[str], query: str, limit: int = 10) -> list[str]:
+    normalized_query = query.strip()
+    if not normalized_query or limit <= 0:
+        return history[:max(limit, 0)]
+    return [
+        normalized_query,
+        *(item for item in history if item != normalized_query),
+    ][:limit]
+
+
 def record_matches_key_filter(
     fields: dict[str, object],
     key: str,
