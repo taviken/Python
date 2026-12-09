@@ -70,6 +70,15 @@ def parse_edited_value(text: str) -> object:
             return text
 
 
+def copied_key_name(key: str, existing_keys: set[str]) -> str:
+    candidate = f"{key}_copy"
+    suffix = 2
+    while candidate in existing_keys:
+        candidate = f"{key}_copy_{suffix}"
+        suffix += 1
+    return candidate
+
+
 def unflatten_dict(fields: dict[str, object]) -> dict[str, object]:
     nested: dict[str, object] = {}
     for path, value in fields.items():

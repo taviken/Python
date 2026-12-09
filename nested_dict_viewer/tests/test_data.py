@@ -5,6 +5,7 @@ import pytest
 
 from nested_dict_viewer.data import (
     flatten_dict,
+    copied_key_name,
     parse_edited_value,
     parse_records,
     resequence_timestamps,
@@ -94,6 +95,14 @@ def test_serialize_records_restores_nested_json_in_input_order():
 def test_serialize_records_rejects_conflicting_flattened_paths():
     with pytest.raises(ValueError, match="conflicts with another key"):
         serialize_records([{"data": "value", "data.id": 12345}])
+
+
+def test_copied_key_name_appends_copy_suffix_without_overwriting():
+    assert copied_key_name("data.id", {"data.id"}) == "data.id_copy"
+    assert copied_key_name(
+        "data.id",
+        {"data.id", "data.id_copy"},
+    ) == "data.id_copy_2"
 
 
 def test_resequence_timestamps_tracks_order_and_uses_fixed_origin():

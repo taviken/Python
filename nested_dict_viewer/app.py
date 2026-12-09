@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from .data import (
     TIMESTAMP_KEY,
     Record,
+    copied_key_name,
     parse_edited_value,
     parse_records,
     resequence_timestamps,
@@ -502,12 +503,8 @@ class NestedDictViewer:
         fields = self._get_record_fields(tree, parent)
         if fields is None:
             return
-        if key in fields and not messagebox.askyesno(
-            "Replace key/value pair?",
-            f"{key!r} already exists. Replace its value?",
-            parent=self.root,
-        ):
-            return
+        if key in fields:
+            key = copied_key_name(key, set(fields))
         self._write_field_pair(tree, parent, key, deepcopy(value))
 
     def _delete_field_pair(self, tree: ttk.Treeview, item: str) -> None:
