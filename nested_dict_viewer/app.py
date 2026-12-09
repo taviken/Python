@@ -240,12 +240,34 @@ class NestedDictViewer:
             yscrollcommand=tree_y_scroll.set,
             xscrollcommand=tree_x_scroll.set,
         )
+        tree.tag_configure("selected-key-record", background="#292d37")
+        tree.bind(
+            "<<TreeviewSelect>>",
+            lambda _event: self._highlight_selected_key_records(tree),
+        )
         tree.grid(row=0, column=0, sticky="nsew")
         tree_y_scroll.grid(row=0, column=1, sticky="ns")
         tree_x_scroll.grid(row=1, column=0, sticky="ew")
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
         return tree
+
+    @staticmethod
+    def _highlight_selected_key_records(tree: ttk.Treeview) -> None:
+        selected_key_records = {
+            tree.parent(item)
+            for item in tree.selection()
+            if tree.parent(item)
+        }
+        for record in tree.get_children():
+            tags = tuple(
+                tag
+                for tag in tree.item(record, "tags")
+                if tag != "selected-key-record"
+            )
+            if record in selected_key_records:
+                tags += ("selected-key-record",)
+            tree.item(record, tags=tags)
 
     def open_file(self) -> None:
         selected = filedialog.askopenfilename(
