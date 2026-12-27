@@ -21,6 +21,11 @@ from .project_session import parse_session, serialize_session
 from .theme import load_themes
 
 
+SOURCE_PAGE_SIZE = 50
+TIMELINE_GROUPS_PER_PAGE = 20
+DICTIONARIES_PER_GROUP_PAGE = 10
+
+
 class DictionaryViewer:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -32,6 +37,13 @@ class DictionaryViewer:
         self.current_theme = next(iter(self.themes))
         self._source: list[dict[object, object]] = []
         self._working: list[dict[object, object]] = []
+        self._source_sorted: list[tuple[int, dict[object, object]]] = []
+        self._working_groups: list[
+            tuple[float, list[tuple[int, dict[object, object]]]]
+        ] = []
+        self._source_page = 0
+        self._working_page = 0
+        self._group_child_pages: dict[float, int] = {}
         self._active_editor: tk.Entry | None = None
         self._dragged_group: list[dict[object, object]] | None = None
         self._dragged_record: dict[object, object] | None = None
@@ -44,11 +56,13 @@ class DictionaryViewer:
         self._drag_origin_y = 0
         self._drag_active = False
         self._rendered_groups: list[
-            tuple[ttk.Frame, ttk.Frame, list[dict[object, object]]]
+            tuple[ttk.Frame, ttk.Frame, list[dict[object, object]], int]
         ] = []
         self._rendered_group_children: dict[
             ttk.Frame, list[tuple[ttk.Frame, dict[object, object]]]
         ] = {}
+        self._rendered_group_child_offsets: dict[ttk.Frame, int] = {}
+        self._rendered_group_pagers: dict[ttk.Frame, ttk.Frame] = {}
         self._timeline_markers: list[
             tuple[tk.Canvas, ttk.Frame, ttk.Frame, object]
         ] = []
@@ -75,6 +89,7 @@ class DictionaryViewer:
             background=colors["background"],
             foreground=colors["foreground"],
         )
+        style.configure("Muted.TLabel", foreground=colors["muted"])
         style.configure(
             "TButton",
             background=colors["button"],
@@ -197,13 +212,50 @@ class DictionaryViewer:
         ttk.Button(
             source_header, text="Import…", command=self.import_source_file
         ).pack(side="right", padx=(0, 8))
+        source_navigation = ttk.Frame(left, style="Panel.TFrame")
+        source_navigation.pack(fill="x", pady=(0, 8))
+        self.source_previous_button = ttk.Button(
+            source_navigation,
+            text="Previous",
+            command=lambda: self._change_source_page(-1),
+        )
+        self.source_previous_button.pack(side="left")
+        self.source_page_label = ttk.Label(source_navigation, style="Muted.TLabel")
+        self.source_page_label.pack(side="left", padx=8)
+        self.source_next_button = ttk.Button(
+            source_navigation,
+            text="Next",
+            command=lambda: self._change_source_page(1),
+        )
+        self.source_next_button.pack(side="left")
+
+        working_header = ttk.Frame(right, style="Panel.TFrame")
+        working_header.pack(fill="x", pady=(0, 8))
         ttk.Label(
-            right,
+            working_header,
             text="Editable timeline · timestamp groups",
             font=("TkDefaultFont", 11, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(side="left")
+        self.working_previous_button = ttk.Button(
+            working_header,
+            text="Previous",
+            command=lambda: self._change_working_page(-1),
+        )
+        self.working_previous_button.pack(side="right")
+        self.working_page_label = ttk.Label(
+            working_header, style="Muted.TLabel", anchor="e"
+        )
+        self.working_page_label.pack(side="right", padx=8)
+        self.working_next_button = ttk.Button(
+            working_header,
+            text="Next",
+            command=lambda: self._change_working_page(1),
+        )
+        self.working_next_button.pack(side="right")
         self.source_canvas, self.source_cards = self._create_card_list(left)
         self.working_canvas, self.working_cards = self._create_card_list(right)
+        self._update_source_page_controls()
+        self._update_working_page_controls()
 
     def _populate_theme_menu(self) -> None:
         self.theme_menu.delete(0, tk.END)
@@ -279,6 +331,9 @@ class DictionaryViewer:
 
         self._source = dictionaries
         self._working = deepcopy(dictionaries)
+        self._source_page = 0
+        self._working_page = 0
+        self._group_child_pages.clear()
         self.path_label.configure(text=str(path))
         self._refresh_cards()
 
@@ -297,12 +352,16 @@ class DictionaryViewer:
             return
 
         self._source = dictionaries
+        self._source_page = 0
+        self._source_sorted = sort_dictionaries_by_timestamp(dictionaries)
         self.path_label.configure(text=f"Read-only source: {path}")
-        self._populate_cards(self.source_cards, self._source, editable=False)
+        self._render_source_page()
 
     def clear_source(self) -> None:
         self._source.clear()
-        self._populate_cards(self.source_cards, self._source, editable=False)
+        self._source_sorted.clear()
+        self._source_page = 0
+        self._render_source_page()
         self.path_label.configure(text="Read-only source cleared")
 
     def save_file(self) -> None:
@@ -355,99 +414,236 @@ class DictionaryViewer:
 
         self._source = source
         self._working = working
+        self._source_page = 0
+        self._working_page = 0
+        self._group_child_pages.clear()
         self.path_label.configure(text=f"Session: {selected}")
         self._refresh_cards()
 
     def _refresh_cards(self) -> None:
-        self._populate_cards(self.source_cards, self._source, editable=False)
-        self._populate_cards(self.working_cards, self._working, editable=True)
+        self._source_sorted = sort_dictionaries_by_timestamp(self._source)
+        self._working_groups = group_dictionaries_by_timestamp(self._working)
+        self._render_source_page()
+        self._render_working_page()
 
-    def _populate_cards(
+    def _change_source_page(self, delta: int) -> None:
+        self._source_page += delta
+        self._render_source_page()
+
+    def _change_working_page(self, delta: int) -> None:
+        self._working_page += delta
+        self._render_working_page()
+
+    def _change_group_child_page(self, group_key: float, delta: int) -> None:
+        current_page = self._group_child_pages.get(group_key, 0)
+        self._group_child_pages[group_key] = max(0, current_page + delta)
+        self._render_working_page()
+
+    def _create_group_child_pager(
         self,
-        container: ttk.Frame,
-        dictionaries: list[dict[object, object]],
-        *,
-        editable: bool,
-    ) -> None:
-        for child in container.winfo_children():
+        group_card: ttk.Frame,
+        group_key: float,
+        page: int,
+        page_count: int,
+        dictionary_count: int,
+    ) -> ttk.Frame:
+        pager = ttk.Frame(group_card, style="CardRow.TFrame")
+        pager.pack(fill="x", pady=(8, 0))
+        previous = ttk.Button(
+            pager,
+            text="Previous",
+            command=lambda: self._change_group_child_page(group_key, -1),
+            state="normal" if page else "disabled",
+        )
+        previous.pack(side="left")
+        first = page * DICTIONARIES_PER_GROUP_PAGE + 1
+        last = min(first + DICTIONARIES_PER_GROUP_PAGE - 1, dictionary_count)
+        ttk.Label(
+            pager,
+            text=f"Dictionaries {first}-{last} of {dictionary_count} · Page {page + 1}/{page_count}",
+            style="Muted.TLabel",
+        ).pack(side="left", padx=8)
+        next_button = ttk.Button(
+            pager,
+            text="Next",
+            command=lambda: self._change_group_child_page(group_key, 1),
+            state="normal" if page + 1 < page_count else "disabled",
+        )
+        next_button.pack(side="left")
+        return pager
+
+    @staticmethod
+    def _page_label(page: int, page_size: int, item_count: int, noun: str) -> str:
+        page_count = max(1, (item_count + page_size - 1) // page_size)
+        if item_count:
+            first = page * page_size + 1
+            last = min(first + page_size - 1, item_count)
+            return f"{noun} {first}-{last} of {item_count} · Page {page + 1}/{page_count}"
+        return f"0 {noun.lower()} · Page 1/1"
+
+    def _update_source_page_controls(self) -> None:
+        page_count = max(
+            1, (len(self._source_sorted) + SOURCE_PAGE_SIZE - 1) // SOURCE_PAGE_SIZE
+        )
+        self._source_page = min(max(0, self._source_page), page_count - 1)
+        self.source_page_label.configure(
+            text=self._page_label(
+                self._source_page,
+                SOURCE_PAGE_SIZE,
+                len(self._source_sorted),
+                "Dictionaries",
+            )
+        )
+        self.source_previous_button.configure(
+            state="normal" if self._source_page else "disabled"
+        )
+        self.source_next_button.configure(
+            state="normal" if self._source_page + 1 < page_count else "disabled"
+        )
+
+    def _update_working_page_controls(self) -> None:
+        page_count = max(
+            1,
+            (len(self._working_groups) + TIMELINE_GROUPS_PER_PAGE - 1)
+            // TIMELINE_GROUPS_PER_PAGE,
+        )
+        self._working_page = min(max(0, self._working_page), page_count - 1)
+        self.working_page_label.configure(
+            text=self._page_label(
+                self._working_page,
+                TIMELINE_GROUPS_PER_PAGE,
+                len(self._working_groups),
+                "Groups",
+            )
+        )
+        self.working_previous_button.configure(
+            state="normal" if self._working_page else "disabled"
+        )
+        self.working_next_button.configure(
+            state="normal" if self._working_page + 1 < page_count else "disabled"
+        )
+
+    def _render_source_page(self) -> None:
+        self._update_source_page_controls()
+        for child in self.source_cards.winfo_children():
             child.destroy()
 
-        if editable:
-            self._rendered_groups.clear()
-            self._rendered_group_children.clear()
-            self._timeline_markers.clear()
-            for _key, entries in group_dictionaries_by_timestamp(dictionaries):
-                group = [dictionary for _index, dictionary in entries]
-                row = ttk.Frame(container, style="Panel.TFrame")
-                row.pack(fill="x")
-                marker = tk.Canvas(
-                    row,
-                    width=145,
-                    bg=self.themes[self.current_theme]["panel"],
-                    highlightthickness=0,
-                    borderwidth=0,
+        first = self._source_page * SOURCE_PAGE_SIZE
+        for index, dictionary in self._source_sorted[first : first + SOURCE_PAGE_SIZE]:
+            self._create_dictionary_card(
+                self.source_cards, index, dictionary, editable=False, nested=False
+            )
+
+    def _render_working_page(self) -> None:
+        self._update_working_page_controls()
+        for child in self.working_cards.winfo_children():
+            child.destroy()
+        self._rendered_groups.clear()
+        self._rendered_group_children.clear()
+        self._rendered_group_child_offsets.clear()
+        self._rendered_group_pagers.clear()
+        self._timeline_markers.clear()
+
+        valid_group_keys = {key for key, _entries in self._working_groups}
+        self._group_child_pages = {
+            key: page
+            for key, page in self._group_child_pages.items()
+            if key in valid_group_keys
+        }
+        first_group = self._working_page * TIMELINE_GROUPS_PER_PAGE
+        visible_groups = self._working_groups[
+            first_group : first_group + TIMELINE_GROUPS_PER_PAGE
+        ]
+        for local_index, (group_key, entries) in enumerate(visible_groups):
+            group_index = first_group + local_index
+            group = [dictionary for _index, dictionary in entries]
+            row = ttk.Frame(self.working_cards, style="Panel.TFrame")
+            row.pack(fill="x")
+            marker = tk.Canvas(
+                row,
+                width=145,
+                bg=self.themes[self.current_theme]["panel"],
+                highlightthickness=0,
+                borderwidth=0,
+            )
+            marker.pack(side="left", fill="y")
+            group_card = ttk.Frame(row, style="Card.TFrame")
+            group_card.pack(side="left", fill="x", expand=True, padx=(0, 3), pady=8)
+            self._rendered_groups.append((row, group_card, group, group_index))
+            header = ttk.Frame(group_card, style="CardHeader.TFrame")
+            header.pack(fill="x")
+            timestamp = group[0]["timestamp"]
+            self._timeline_markers.append((marker, group_card, header, timestamp))
+            marker.bind(
+                "<Configure>",
+                lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
+                    canvas, card, title, value
+                ),
+            )
+            row.bind(
+                "<Configure>",
+                lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
+                    canvas, card, title, value
+                ),
+            )
+            count_label = "dictionary" if len(group) == 1 else "dictionaries"
+            ttk.Label(
+                header,
+                text=f"{len(group)} {count_label}",
+                style="CardHeader.TLabel",
+            ).pack(side="left", fill="x", expand=True)
+            move_handle = ttk.Label(
+                header,
+                text="Move group",
+                style="CardHeader.TLabel",
+                cursor="fleur",
+            )
+            move_handle.pack(side="right")
+            move_handle.bind(
+                "<ButtonPress-1>",
+                lambda event, records=group, frame=row: self._start_group_drag(
+                    event, records, frame
+                ),
+            )
+            move_handle.bind("<B1-Motion>", self._update_card_drag)
+            move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
+
+            child_page_count = max(
+                1,
+                (len(entries) + DICTIONARIES_PER_GROUP_PAGE - 1)
+                // DICTIONARIES_PER_GROUP_PAGE,
+            )
+            child_page = min(
+                max(0, self._group_child_pages.get(group_key, 0)),
+                child_page_count - 1,
+            )
+            self._group_child_pages[group_key] = child_page
+            child_start = child_page * DICTIONARIES_PER_GROUP_PAGE
+            visible_entries = entries[
+                child_start : child_start + DICTIONARIES_PER_GROUP_PAGE
+            ]
+            group_children = []
+            for index, dictionary in visible_entries:
+                child_card = self._create_dictionary_card(
+                    group_card,
+                    index,
+                    dictionary,
+                    editable=True,
+                    nested=True,
+                    group_card=group_card,
                 )
-                marker.pack(side="left", fill="y")
-                group_card = ttk.Frame(row, style="Card.TFrame")
-                group_card.pack(side="left", fill="x", expand=True, padx=(0, 3), pady=8)
-                self._rendered_groups.append((row, group_card, group))
-                header = ttk.Frame(group_card, style="CardHeader.TFrame")
-                header.pack(fill="x")
-                timestamp = group[0]["timestamp"]
-                self._timeline_markers.append(
-                    (marker, group_card, header, timestamp)
-                )
-                marker.bind(
-                    "<Configure>",
-                    lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
-                        canvas, card, title, value
-                    ),
-                )
-                row.bind(
-                    "<Configure>",
-                    lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
-                        canvas, card, title, value
-                    ),
-                )
-                count_label = (
-                    "dictionary" if len(group) == 1 else "dictionaries"
-                )
-                ttk.Label(
-                    header,
-                    text=f"{len(group)} {count_label}",
-                    style="CardHeader.TLabel",
-                ).pack(side="left", fill="x", expand=True)
-                move_handle = ttk.Label(
-                    header,
-                    text="Move group",
-                    style="CardHeader.TLabel",
-                    cursor="fleur",
-                )
-                move_handle.pack(side="right")
-                move_handle.bind(
-                    "<ButtonPress-1>",
-                    lambda event, records=group, frame=row: self._start_group_drag(
-                        event, records, frame
-                    ),
-                )
-                move_handle.bind("<B1-Motion>", self._update_card_drag)
-                move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
-                group_children = []
-                for index, dictionary in entries:
-                    child_card = self._create_dictionary_card(
+                group_children.append((child_card, dictionary))
+            self._rendered_group_children[group_card] = group_children
+            self._rendered_group_child_offsets[group_card] = child_start
+            if child_page_count > 1:
+                self._rendered_group_pagers[group_card] = (
+                    self._create_group_child_pager(
                         group_card,
-                        index,
-                        dictionary,
-                        editable=True,
-                        nested=True,
-                        group_card=group_card,
+                        group_key,
+                        child_page,
+                        child_page_count,
+                        len(entries),
                     )
-                    group_children.append((child_card, dictionary))
-                self._rendered_group_children[group_card] = group_children
-        else:
-            for index, dictionary in sort_dictionaries_by_timestamp(dictionaries):
-                self._create_dictionary_card(
-                    container, index, dictionary, editable=False, nested=False
                 )
 
     def _create_dictionary_card(
@@ -681,7 +877,8 @@ class DictionaryViewer:
                 self._dragged_card.winfo_height() if self._dragged_card else 40,
             )
         cards = [
-            row for row, _group_card, _group in self._rendered_groups
+            row
+            for row, _group_card, _group, _group_index in self._rendered_groups
             if row is not self._dragged_card
         ]
         target = next(
@@ -698,7 +895,7 @@ class DictionaryViewer:
         target_group = next(
             (
                 group_card
-                for row, group_card, _records in self._rendered_groups
+                for row, group_card, _records, _group_index in self._rendered_groups
                 if row.winfo_rootx() <= pointer_x
                 <= row.winfo_rootx() + row.winfo_width()
                 and row.winfo_rooty() <= pointer_y
@@ -725,7 +922,7 @@ class DictionaryViewer:
                 for card in children
                 if pointer_y < card.winfo_rooty() + card.winfo_height() / 2
             ),
-            None,
+            self._rendered_group_pagers.get(target_group),
         )
         if self._drag_placeholder_parent is not target_group:
             if self._drag_placeholder is not None:
@@ -740,11 +937,13 @@ class DictionaryViewer:
     def _finish_card_drag(self, event: tk.Event) -> None:
         changed = False
         if self._drag_active and self._drag_placeholder is not None:
-            groups = group_dictionaries_by_timestamp(self._working)
+            groups = self._working_groups
             if self._drag_kind == "group" and self._dragged_group is not None:
-                target_index = self.working_cards.pack_slaves().index(
-                    self._drag_placeholder
+                target_index = (
+                    self._working_page * TIMELINE_GROUPS_PER_PAGE
+                    + self.working_cards.pack_slaves().index(self._drag_placeholder)
                 )
+                target_index = min(target_index, len(groups) - 1)
                 source_index = next(
                     index
                     for index, (_key, entries) in enumerate(groups)
@@ -767,17 +966,14 @@ class DictionaryViewer:
                 and self._drag_target_group is not None
             ):
                 target_group_index = next(
-                    index
-                    for index, (_row, group_card, _records) in enumerate(
-                        self._rendered_groups
-                    )
+                    group_index
+                    for _row, group_card, _records, group_index in self._rendered_groups
                     if group_card is self._drag_target_group
                 )
                 target_dictionary_index = (
-                    self._drag_target_group.pack_slaves().index(
-                        self._drag_placeholder
-                    )
+                    self._drag_target_group.pack_slaves().index(self._drag_placeholder)
                     - 1
+                    + self._rendered_group_child_offsets[self._drag_target_group]
                 )
                 source_group_index, source_dictionary_index = next(
                     (group_index, dictionary_index)
