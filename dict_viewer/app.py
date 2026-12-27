@@ -8,6 +8,7 @@ import zlib
 
 from .data import (
     flatten_dictionary_items,
+    move_dictionaries_by_timestamp,
     parse_dictionaries,
     parse_edited_value,
     sort_dictionaries_by_timestamp,
@@ -29,9 +30,11 @@ class DictionaryViewer:
         self.current_theme = next(iter(self.themes))
         self._source: list[dict[object, object]] = []
         self._working: list[dict[object, object]] = []
-        self._source_items: dict[str, tuple[int, tuple[object, ...]]] = {}
-        self._working_items: dict[str, tuple[int, tuple[object, ...]]] = {}
         self._active_editor: tk.Entry | None = None
+        self._dragged_record: dict[object, object] | None = None
+        self._dragged_card: ttk.Frame | None = None
+        self._drag_origin_y = 0
+        self._drag_active = False
 
         self._configure_style()
         self._build_layout()
@@ -63,25 +66,43 @@ class DictionaryViewer:
         )
         style.map("TButton", background=[("active", colors["button_active"])])
         style.configure(
-            "Treeview",
+            "Card.TFrame",
             background=colors["panel"],
-            fieldbackground=colors["panel"],
-            foreground=colors["foreground"],
-            rowheight=25,
-            borderwidth=0,
+            bordercolor=colors["border"],
+            relief="solid",
+            borderwidth=1,
+            padding=8,
         )
-        style.map(
-            "Treeview",
-            background=[("selected", colors["selection"])],
-            foreground=[("selected", colors["foreground"])],
-        )
+        style.configure("CardRow.TFrame", background=colors["panel"])
         style.configure(
-            "Treeview.Heading",
+            "Dragging.TFrame",
+            background=colors["selection"],
+            bordercolor=colors["accent"],
+            relief="solid",
+            borderwidth=2,
+            padding=8,
+        )
+        style.configure("CardHeader.TFrame", background=colors["heading"])
+        style.configure(
+            "CardHeader.TLabel",
             background=colors["heading"],
             foreground=colors["foreground"],
-            padding=(7, 6),
+            padding=6,
+        )
+        style.configure(
+            "CardKey.TLabel",
+            background=colors["panel"],
+            foreground=colors["muted"],
+        )
+        style.configure(
+            "CardValue.TLabel",
+            background=colors["panel"],
+            foreground=colors["foreground"],
         )
         self.root.configure(bg=colors["background"])
+        if hasattr(self, "source_canvas"):
+            self.source_canvas.configure(bg=colors["panel"])
+            self.working_canvas.configure(bg=colors["panel"])
 
     def _build_layout(self) -> None:
         self.theme_var = tk.StringVar(value=self.current_theme)
@@ -146,9 +167,8 @@ class DictionaryViewer:
             text="Editable copy · timeline",
             font=("TkDefaultFont", 11, "bold"),
         ).pack(anchor="w", pady=(0, 8))
-        self.source_tree = self._create_tree(left)
-        self.working_tree = self._create_tree(right)
-        self.working_tree.bind("<Double-1>", self._begin_edit)
+        self.source_canvas, self.source_cards = self._create_card_list(left)
+        self.working_canvas, self.working_cards = self._create_card_list(right)
 
     def _populate_theme_menu(self) -> None:
         self.theme_menu.delete(0, tk.END)
@@ -181,24 +201,32 @@ class DictionaryViewer:
         self._populate_theme_menu()
         self._select_theme()
 
-    @staticmethod
-    def _create_tree(parent: ttk.Frame) -> ttk.Treeview:
+    def _create_card_list(self, parent: ttk.Frame) -> tuple[tk.Canvas, ttk.Frame]:
         frame = ttk.Frame(parent, style="Panel.TFrame")
         frame.pack(fill="both", expand=True)
-        tree = ttk.Treeview(frame, columns=("key", "value"), show="tree headings")
-        tree.heading("#0", text="Dictionary")
-        tree.heading("key", text="Key")
-        tree.heading("value", text="Value")
-        tree.column("#0", width=135, minwidth=90, stretch=False)
-        tree.column("key", width=220, minwidth=110, stretch=False)
-        tree.column("value", width=250, minwidth=100)
-        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        tree.grid(row=0, column=0, sticky="nsew")
+        canvas = tk.Canvas(
+            frame,
+            bg=self.themes[self.current_theme]["panel"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+        cards = ttk.Frame(canvas, style="Panel.TFrame")
+        window = canvas.create_window((0, 0), window=cards, anchor="nw")
+        cards.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(window, width=event.width),
+        )
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
-        return tree
+        return canvas, cards
 
     def open_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -217,7 +245,7 @@ class DictionaryViewer:
         self._source = dictionaries
         self._working = deepcopy(dictionaries)
         self.path_label.configure(text=str(path))
-        self._refresh_trees()
+        self._refresh_cards()
 
     def import_source_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -235,11 +263,11 @@ class DictionaryViewer:
 
         self._source = dictionaries
         self.path_label.configure(text=f"Read-only source: {path}")
-        self._populate_tree(self.source_tree, self._source, self._source_items)
+        self._populate_cards(self.source_cards, self._source, editable=False)
 
     def clear_source(self) -> None:
         self._source.clear()
-        self._populate_tree(self.source_tree, self._source, self._source_items)
+        self._populate_cards(self.source_cards, self._source, editable=False)
         self.path_label.configure(text="Read-only source cleared")
 
     def save_file(self) -> None:
@@ -293,37 +321,132 @@ class DictionaryViewer:
         self._source = source
         self._working = working
         self.path_label.configure(text=f"Session: {selected}")
-        self._refresh_trees()
+        self._refresh_cards()
 
-    def _refresh_trees(self) -> None:
-        self._populate_tree(self.source_tree, self._source, self._source_items)
-        self._populate_tree(self.working_tree, self._working, self._working_items)
+    def _refresh_cards(self) -> None:
+        self._populate_cards(self.source_cards, self._source, editable=False)
+        self._populate_cards(self.working_cards, self._working, editable=True)
 
-    def _populate_tree(
+    def _populate_cards(
         self,
-        tree: ttk.Treeview,
+        container: ttk.Frame,
         dictionaries: list[dict[object, object]],
-        item_paths: dict[str, tuple[int, tuple[object, ...]]],
+        *,
+        editable: bool,
     ) -> None:
-        tree.delete(*tree.get_children())
-        item_paths.clear()
+        for child in container.winfo_children():
+            child.destroy()
+
         ordered_dictionaries = sort_dictionaries_by_timestamp(dictionaries)
         for index, dictionary in ordered_dictionaries:
-            record = tree.insert(
-                "",
-                "end",
+            card = ttk.Frame(container, style="Card.TFrame")
+            card.pack(fill="x", padx=3, pady=5)
+            card_header = ttk.Frame(card, style="CardHeader.TFrame")
+            card_header.pack(fill="x")
+            ttk.Label(
+                card_header,
                 text=f"{dictionary['timestamp']} · Dictionary {index + 1}",
-                values=("", "{...}"),
-                open=True,
-            )
-            for path, value in flatten_dictionary_items(dictionary):
-                item = tree.insert(
-                    record,
-                    "end",
-                    text="",
-                    values=(self._format_key_path(path), repr(value)),
+                style="CardHeader.TLabel",
+            ).pack(side="left", fill="x", expand=True)
+            if editable:
+                move_handle = ttk.Label(
+                    card_header,
+                    text="Move",
+                    style="CardHeader.TLabel",
+                    cursor="fleur",
                 )
-                item_paths[item] = (index, path)
+                move_handle.pack(side="right")
+                move_handle.bind(
+                    "<ButtonPress-1>",
+                    lambda event, item=dictionary, frame=card: self._start_card_drag(
+                        event, item, frame
+                    ),
+                )
+                move_handle.bind(
+                    "<B1-Motion>",
+                    self._update_card_drag,
+                )
+                move_handle.bind(
+                    "<ButtonRelease-1>",
+                    self._finish_card_drag,
+                )
+
+            for path, value in flatten_dictionary_items(dictionary):
+                row = ttk.Frame(card, style="CardRow.TFrame")
+                row.pack(fill="x", pady=(6, 0))
+                ttk.Label(
+                    row,
+                    text=self._format_key_path(path),
+                    style="CardKey.TLabel",
+                    anchor="nw",
+                    wraplength=150,
+                ).grid(row=0, column=0, sticky="new", padx=(2, 10))
+                value_label = ttk.Label(
+                    row,
+                    text=repr(value),
+                    style="CardValue.TLabel",
+                    anchor="nw",
+                    justify="left",
+                    wraplength=200,
+                )
+                value_label.grid(row=0, column=1, sticky="new", padx=(0, 2))
+                row.columnconfigure(0, weight=1, minsize=100)
+                row.columnconfigure(1, weight=2)
+                if editable:
+                    value_label.bind(
+                        "<Double-1>",
+                        lambda event, item=dictionary, item_path=path, label=value_label: self._begin_edit(
+                            event, item, item_path, label
+                        ),
+                    )
+
+    def _start_card_drag(
+        self,
+        event: tk.Event,
+        dictionary: dict[object, object],
+        card: ttk.Frame,
+    ) -> None:
+        self._dragged_record = dictionary
+        self._dragged_card = card
+        self._drag_origin_y = event.y_root
+        self._drag_active = False
+
+    def _update_card_drag(self, event: tk.Event) -> None:
+        if self._dragged_card is None:
+            return
+        if abs(event.y_root - self._drag_origin_y) >= 5:
+            self._drag_active = True
+            self._dragged_card.configure(style="Dragging.TFrame")
+
+    def _finish_card_drag(self, event: tk.Event) -> None:
+        if self._drag_active and self._dragged_record is not None:
+            cards = list(self.working_cards.winfo_children())
+            target_index = len(cards) - 1
+            for index, card in enumerate(cards):
+                midpoint = card.winfo_rooty() + card.winfo_height() / 2
+                if event.y_root < midpoint:
+                    target_index = index
+                    break
+
+            timeline = [
+                dictionary
+                for _index, dictionary in sort_dictionaries_by_timestamp(self._working)
+            ]
+            source_index = next(
+                index
+                for index, dictionary in enumerate(timeline)
+                if dictionary is self._dragged_record
+            )
+            if source_index != target_index:
+                self._working = move_dictionaries_by_timestamp(
+                    self._working, source_index, target_index
+                )
+                self._refresh_cards()
+            elif self._dragged_card is not None:
+                self._dragged_card.configure(style="Card.TFrame")
+        self._dragged_record = None
+        self._dragged_card = None
+        self._drag_active = False
 
     @staticmethod
     def _format_key_path(path: tuple[object, ...]) -> str:
@@ -334,16 +457,16 @@ class DictionaryViewer:
             return ".".join(path)
         return " / ".join(repr(key) for key in path)
 
-    def _begin_edit(self, event: tk.Event) -> None:
-        tree = self.working_tree
-        item = tree.identify_row(event.y)
-        column = tree.identify_column(event.x)
-        bounds = tree.bbox(item, column) if item else ()
-        if column != "#2" or not item or item not in self._working_items or not bounds:
-            return
-
+    def _begin_edit(
+        self,
+        _event: tk.Event,
+        dictionary: dict[object, object],
+        path: tuple[object, ...],
+        value_label: ttk.Label,
+    ) -> None:
+        parent_frame = value_label.master
         editor = tk.Entry(
-            tree,
+            parent_frame,
             bg=self.themes[self.current_theme]["panel"],
             fg=self.themes[self.current_theme]["foreground"],
             insertbackground=self.themes[self.current_theme]["accent"],
@@ -352,32 +475,47 @@ class DictionaryViewer:
             borderwidth=1,
         )
         self._active_editor = editor
-        editor.insert(0, tree.set(item, "value"))
+        editor.insert(0, value_label.cget("text"))
         editor.select_range(0, tk.END)
-        editor.place(x=bounds[0], y=bounds[1], width=bounds[2], height=bounds[3])
+        editor.place(
+            x=value_label.winfo_x(),
+            y=value_label.winfo_y(),
+            width=value_label.winfo_width(),
+            height=value_label.winfo_height(),
+        )
         editor.bind(
             "<Return>",
-            lambda _event: self._finish_edit(item, editor, commit=True),
+            lambda _event: self._finish_edit(
+                editor, dictionary, path, commit=True
+            ),
         )
         editor.bind(
             "<Escape>",
-            lambda _event: self._finish_edit(item, editor, commit=False),
+            lambda _event: self._finish_edit(
+                editor, dictionary, path, commit=False
+            ),
         )
         editor.bind(
             "<FocusOut>",
-            lambda _event: self._finish_edit(item, editor, commit=True),
+            lambda _event: self._finish_edit(
+                editor, dictionary, path, commit=True
+            ),
         )
         editor.focus_set()
 
     def _finish_edit(
-        self, item: str, editor: tk.Entry, *, commit: bool
+        self,
+        editor: tk.Entry,
+        dictionary: dict[object, object],
+        path: tuple[object, ...],
+        *,
+        commit: bool,
     ) -> str:
         if self._active_editor is not editor:
             return "break"
         self._active_editor = None
-        if commit and item in self._working_items:
-            record_index, path = self._working_items[item]
-            edited_value = parse_edited_value(editor.get())
+        edited_value = parse_edited_value(editor.get())
+        if commit:
             if path == ("timestamp",):
                 try:
                     timestamp_sort_key(edited_value)
@@ -387,12 +525,13 @@ class DictionaryViewer:
                     )
                     editor.destroy()
                     return "break"
-            parent = self._working[record_index]
+            parent = dictionary
             for key in path[:-1]:
                 parent = parent[key]
             parent[path[-1]] = edited_value
-            self._refresh_trees()
         editor.destroy()
+        if commit:
+            self._refresh_cards()
         return "break"
 
 

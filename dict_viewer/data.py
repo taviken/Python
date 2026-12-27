@@ -65,6 +65,23 @@ def sort_dictionaries_by_timestamp(
     )
 
 
+def move_dictionaries_by_timestamp(
+    dictionaries: list[dict[object, object]],
+    source_index: int,
+    target_index: int,
+) -> list[dict[object, object]]:
+    ordered = [dictionary for _index, dictionary in sort_dictionaries_by_timestamp(dictionaries)]
+    if not 0 <= source_index < len(ordered) or not 0 <= target_index < len(ordered):
+        raise IndexError("dictionary position is outside the timeline")
+
+    timestamps = [dictionary["timestamp"] for dictionary in ordered]
+    moved = ordered.pop(source_index)
+    ordered.insert(target_index, moved)
+    for dictionary, timestamp in zip(ordered, timestamps):
+        dictionary["timestamp"] = timestamp
+    return ordered
+
+
 def parse_dictionaries(text: str) -> list[dict[object, object]]:
     dictionaries: list[dict[object, object]] = []
     for line_number, line in enumerate(text.splitlines(), start=1):

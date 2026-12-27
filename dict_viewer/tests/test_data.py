@@ -2,6 +2,7 @@ import pytest
 
 from dict_viewer.data import (
     flatten_dictionary_items,
+    move_dictionaries_by_timestamp,
     parse_dictionaries,
     parse_edited_value,
     sort_dictionaries_by_timestamp,
@@ -52,6 +53,23 @@ def test_sort_dictionaries_by_timestamp_returns_chronological_order():
     ordered = sort_dictionaries_by_timestamp(dictionaries)
 
     assert [index for index, _dictionary in ordered] == [1, 2, 0]
+
+
+def test_move_dictionaries_reorders_cards_and_reassigns_timestamps():
+    dictionaries = [
+        {"timestamp": 1, "id": "first"},
+        {"timestamp": 2, "id": "second"},
+        {"timestamp": 3, "id": "third"},
+    ]
+
+    moved = move_dictionaries_by_timestamp(dictionaries, 0, 2)
+
+    assert [dictionary["id"] for dictionary in moved] == [
+        "second",
+        "third",
+        "first",
+    ]
+    assert [dictionary["timestamp"] for dictionary in moved] == [1, 2, 3]
 
 
 @pytest.mark.parametrize(
