@@ -161,7 +161,9 @@ class DictionaryViewer:
         file_menu.add_command(label="Open project session…", command=self.open_session)
         file_menu.add_command(label="Save project session…", command=self.save_session)
         file_menu.add_separator()
-        file_menu.add_command(label="Open dictionaries…", command=self.open_file)
+        file_menu.add_command(
+            label="Open editable dictionaries…", command=self.open_file
+        )
         file_menu.add_command(
             label="Save edited dictionaries as…", command=self.save_file
         )
@@ -180,7 +182,7 @@ class DictionaryViewer:
         ttk.Label(
             header, text="Dictionary Viewer", font=("TkDefaultFont", 16, "bold")
         ).pack(side="left")
-        ttk.Button(header, text="Open…", command=self.open_file).pack(
+        ttk.Button(header, text="Open editable…", command=self.open_file).pack(
             side="right", padx=(8, 0)
         )
         ttk.Button(header, text="Save as…", command=self.save_file).pack(side="right")
@@ -317,7 +319,7 @@ class DictionaryViewer:
 
     def open_file(self) -> None:
         selected = filedialog.askopenfilename(
-            title="Open dictionary file",
+            title="Open editable dictionaries",
             filetypes=(("Text files", "*.txt *.dict *.pydata"), ("All files", "*")),
         )
         if not selected:
@@ -329,12 +331,10 @@ class DictionaryViewer:
             messagebox.showerror("Could not open file", str(error), parent=self.root)
             return
 
-        self._source = dictionaries
         self._working = deepcopy(dictionaries)
-        self._source_page = 0
         self._working_page = 0
         self._group_child_pages.clear()
-        self.path_label.configure(text=str(path))
+        self.path_label.configure(text=f"Editable: {path}")
         self._refresh_cards()
 
     def import_source_file(self) -> None:
