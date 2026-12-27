@@ -1,6 +1,7 @@
 import pytest
 
 from dict_viewer.data import parse_dictionaries, parse_edited_value, serialize_dictionaries
+from dict_viewer.theme import load_themes
 
 
 def test_parse_dictionaries_reads_python_literals_one_per_line():
@@ -38,3 +39,25 @@ def test_serialize_dictionaries_writes_one_python_literal_per_line():
 def test_parse_edited_value_accepts_literals_and_plain_text():
     assert parse_edited_value("42") == 42
     assert parse_edited_value("updated") == "updated"
+
+
+def test_load_themes_reads_named_color_dictionaries(tmp_path):
+    theme_path = tmp_path / "themes.json"
+    theme_path.write_text(
+        '{"Custom": {'
+        '"background": "#000000", "panel": "#000000", "foreground": "#000000", '
+        '"muted": "#000000", "accent": "#000000", "button": "#000000", '
+        '"button_active": "#000000", "selection": "#000000", "heading": "#000000", '
+        '"border": "#000000"}}',
+        encoding="utf-8",
+    )
+
+    assert load_themes(theme_path)["Custom"]["background"] == "#000000"
+
+
+def test_load_themes_rejects_missing_colors(tmp_path):
+    theme_path = tmp_path / "themes.json"
+    theme_path.write_text('{"Broken": {"background": "#000000"}}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="missing colors"):
+        load_themes(theme_path)

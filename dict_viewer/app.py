@@ -6,12 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .data import parse_dictionaries, parse_edited_value, serialize_dictionaries
-
-
-BACKGROUND = "#17191f"
-PANEL = "#20232b"
-FOREGROUND = "#e6e8ed"
-ACCENT = "#7aa2f7"
+from .theme import load_themes
 
 
 class DictionaryViewer:
@@ -20,8 +15,9 @@ class DictionaryViewer:
         self.root.title("Dictionary Viewer")
         self.root.geometry("1100x680")
         self.root.minsize(760, 420)
-        self.root.configure(bg=BACKGROUND)
 
+        self.themes = load_themes()
+        self.current_theme = next(iter(self.themes))
         self._source: list[dict[object, object]] = []
         self._working: list[dict[object, object]] = []
         self._source_items: dict[str, tuple[int, tuple[object, ...]]] = {}
@@ -32,42 +28,51 @@ class DictionaryViewer:
         self._build_layout()
 
     def _configure_style(self) -> None:
+        colors = self.themes[self.current_theme]
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.configure(
             ".",
-            background=BACKGROUND,
-            foreground=FOREGROUND,
-            fieldbackground=PANEL,
-            bordercolor="#343944",
+            background=colors["background"],
+            foreground=colors["foreground"],
+            fieldbackground=colors["panel"],
+            bordercolor=colors["border"],
             font=("TkDefaultFont", 10),
         )
-        style.configure("TFrame", background=BACKGROUND)
-        style.configure("Panel.TFrame", background=PANEL)
-        style.configure("TLabel", background=BACKGROUND, foreground=FOREGROUND)
+        style.configure("TFrame", background=colors["background"])
+        style.configure("Panel.TFrame", background=colors["panel"])
         style.configure(
-            "TButton", background="#303541", foreground=FOREGROUND, padding=(10, 6)
+            "TLabel",
+            background=colors["background"],
+            foreground=colors["foreground"],
         )
-        style.map("TButton", background=[("active", "#3b4252")])
+        style.configure(
+            "TButton",
+            background=colors["button"],
+            foreground=colors["foreground"],
+            padding=(10, 6),
+        )
+        style.map("TButton", background=[("active", colors["button_active"])])
         style.configure(
             "Treeview",
-            background=PANEL,
-            fieldbackground=PANEL,
-            foreground=FOREGROUND,
+            background=colors["panel"],
+            fieldbackground=colors["panel"],
+            foreground=colors["foreground"],
             rowheight=25,
             borderwidth=0,
         )
         style.map(
             "Treeview",
-            background=[("selected", "#39445c")],
-            foreground=[("selected", FOREGROUND)],
+            background=[("selected", colors["selection"])],
+            foreground=[("selected", colors["foreground"])],
         )
         style.configure(
             "Treeview.Heading",
-            background="#292d37",
-            foreground=FOREGROUND,
+            background=colors["heading"],
+            foreground=colors["foreground"],
             padding=(7, 6),
         )
+        self.root.configure(bg=colors["background"])
 
     def _build_layout(self) -> None:
         header = ttk.Frame(self.root, padding=(16, 12))
@@ -79,11 +84,24 @@ class DictionaryViewer:
             side="right", padx=(8, 0)
         )
         ttk.Button(header, text="Save as…", command=self.save_file).pack(side="right")
+        ttk.Button(header, text="Reload themes", command=self._reload_themes).pack(
+            side="right", padx=(0, 8)
+        )
+        self.theme_var = tk.StringVar(value=self.current_theme)
+        self.theme_picker = ttk.Combobox(
+            header,
+            textvariable=self.theme_var,
+            values=tuple(self.themes),
+            state="readonly",
+            width=12,
+        )
+        self.theme_picker.pack(side="right", padx=(0, 8))
+        self.theme_picker.bind("<<ComboboxSelected>>", self._select_theme)
+        ttk.Label(header, text="Theme").pack(side="right", padx=(0, 6))
 
         self.path_label = ttk.Label(
             self.root,
             text="Open a text file with one Python dictionary per line",
-            foreground="#a3a9b5",
         )
         self.path_label.pack(anchor="w", padx=16, pady=(0, 10))
 
@@ -103,6 +121,27 @@ class DictionaryViewer:
         self.source_tree = self._create_tree(left)
         self.working_tree = self._create_tree(right)
         self.working_tree.bind("<Double-1>", self._begin_edit)
+
+    def _select_theme(self, _event: tk.Event | None = None) -> None:
+        selected = self.theme_var.get()
+        if selected in self.themes:
+            self.current_theme = selected
+            self._configure_style()
+            self.path_label.configure(foreground=self.themes[selected]["muted"])
+
+    def _reload_themes(self) -> None:
+        try:
+            themes = load_themes()
+        except ValueError as error:
+            messagebox.showerror("Could not reload themes", str(error), parent=self.root)
+            return
+
+        self.themes = themes
+        if self.current_theme not in themes:
+            self.current_theme = next(iter(themes))
+        self.theme_var.set(self.current_theme)
+        self.theme_picker.configure(values=tuple(themes))
+        self._select_theme()
 
     @staticmethod
     def _create_tree(parent: ttk.Frame) -> ttk.Treeview:
@@ -215,10 +254,10 @@ class DictionaryViewer:
 
         editor = tk.Entry(
             tree,
-            bg=PANEL,
-            fg=FOREGROUND,
-            insertbackground=ACCENT,
-            selectbackground="#39445c",
+            bg=self.themes[self.current_theme]["panel"],
+            fg=self.themes[self.current_theme]["foreground"],
+            insertbackground=self.themes[self.current_theme]["accent"],
+            selectbackground=self.themes[self.current_theme]["selection"],
             relief="solid",
             borderwidth=1,
         )
