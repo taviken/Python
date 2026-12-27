@@ -44,11 +44,14 @@ class DictionaryViewer:
         self._drag_origin_y = 0
         self._drag_active = False
         self._rendered_groups: list[
-            tuple[ttk.Frame, list[dict[object, object]]]
+            tuple[ttk.Frame, ttk.Frame, list[dict[object, object]]]
         ] = []
         self._rendered_group_children: dict[
             ttk.Frame, list[tuple[ttk.Frame, dict[object, object]]]
         ] = {}
+        self._timeline_markers: list[
+            tuple[tk.Canvas, ttk.Frame, ttk.Frame, object]
+        ] = []
 
         self._configure_style()
         self._build_layout()
@@ -130,6 +133,11 @@ class DictionaryViewer:
         if hasattr(self, "source_canvas"):
             self.source_canvas.configure(bg=colors["panel"])
             self.working_canvas.configure(bg=colors["panel"])
+            for marker, group_card, header, timestamp in self._timeline_markers:
+                marker.configure(bg=colors["panel"])
+                self._draw_timeline_marker(
+                    marker, group_card, header, timestamp
+                )
 
     def _build_layout(self) -> None:
         self.theme_var = tk.StringVar(value=self.current_theme)
@@ -367,19 +375,46 @@ class DictionaryViewer:
         if editable:
             self._rendered_groups.clear()
             self._rendered_group_children.clear()
+            self._timeline_markers.clear()
             for _key, entries in group_dictionaries_by_timestamp(dictionaries):
                 group = [dictionary for _index, dictionary in entries]
-                group_card = ttk.Frame(container, style="Card.TFrame")
-                group_card.pack(fill="x", padx=3, pady=8)
-                self._rendered_groups.append((group_card, group))
+                row = ttk.Frame(container, style="Panel.TFrame")
+                row.pack(fill="x")
+                marker = tk.Canvas(
+                    row,
+                    width=145,
+                    bg=self.themes[self.current_theme]["panel"],
+                    highlightthickness=0,
+                    borderwidth=0,
+                )
+                marker.pack(side="left", fill="y")
+                group_card = ttk.Frame(row, style="Card.TFrame")
+                group_card.pack(side="left", fill="x", expand=True, padx=(0, 3), pady=8)
+                self._rendered_groups.append((row, group_card, group))
                 header = ttk.Frame(group_card, style="CardHeader.TFrame")
                 header.pack(fill="x")
+                timestamp = group[0]["timestamp"]
+                self._timeline_markers.append(
+                    (marker, group_card, header, timestamp)
+                )
+                marker.bind(
+                    "<Configure>",
+                    lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
+                        canvas, card, title, value
+                    ),
+                )
+                row.bind(
+                    "<Configure>",
+                    lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
+                        canvas, card, title, value
+                    ),
+                )
                 count_label = (
                     "dictionary" if len(group) == 1 else "dictionaries"
                 )
                 ttk.Label(
                     header,
-                    text=f"{group[0]['timestamp']} · {len(group)} {count_label}",
+                    text=f"{len(group)} {count_label}",
                     style="CardHeader.TLabel",
                 ).pack(side="left", fill="x", expand=True)
                 move_handle = ttk.Label(
@@ -391,7 +426,7 @@ class DictionaryViewer:
                 move_handle.pack(side="right")
                 move_handle.bind(
                     "<ButtonPress-1>",
-                    lambda event, records=group, frame=group_card: self._start_group_drag(
+                    lambda event, records=group, frame=row: self._start_group_drag(
                         event, records, frame
                     ),
                 )
@@ -488,6 +523,42 @@ class DictionaryViewer:
                     ),
                 )
         return card
+
+    def _draw_timeline_marker(
+        self,
+        marker: tk.Canvas,
+        group_card: ttk.Frame,
+        header: ttk.Frame,
+        timestamp: object,
+    ) -> None:
+        width = marker.winfo_width()
+        height = marker.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+        x = width - 14
+        y = group_card.winfo_y() + header.winfo_height() / 2
+        colors = self.themes[self.current_theme]
+        marker.delete("all")
+        marker.create_line(x, 0, x, height, fill=colors["accent"], width=2)
+        marker.create_text(
+            x - 10,
+            y,
+            text=str(timestamp),
+            anchor="e",
+            width=max(40, x - 22),
+            fill=colors["foreground"],
+            font=("TkDefaultFont", 9),
+            justify="right",
+        )
+        marker.create_oval(
+            x - 6,
+            y - 6,
+            x + 6,
+            y + 6,
+            fill=colors["accent"],
+            outline=colors["background"],
+            width=2,
+        )
 
     def _start_group_drag(
         self,
@@ -610,8 +681,8 @@ class DictionaryViewer:
                 self._dragged_card.winfo_height() if self._dragged_card else 40,
             )
         cards = [
-            card for card, _group in self._rendered_groups
-            if card is not self._dragged_card
+            row for row, _group_card, _group in self._rendered_groups
+            if row is not self._dragged_card
         ]
         target = next(
             (
@@ -627,11 +698,11 @@ class DictionaryViewer:
         target_group = next(
             (
                 group_card
-                for group_card, _records in self._rendered_groups
-                if group_card.winfo_rootx() <= pointer_x
-                <= group_card.winfo_rootx() + group_card.winfo_width()
-                and group_card.winfo_rooty() <= pointer_y
-                <= group_card.winfo_rooty() + group_card.winfo_height()
+                for row, group_card, _records in self._rendered_groups
+                if row.winfo_rootx() <= pointer_x
+                <= row.winfo_rootx() + row.winfo_width()
+                and row.winfo_rooty() <= pointer_y
+                <= row.winfo_rooty() + row.winfo_height()
             ),
             None,
         )
@@ -697,7 +768,7 @@ class DictionaryViewer:
             ):
                 target_group_index = next(
                     index
-                    for index, (group_card, _records) in enumerate(
+                    for index, (_row, group_card, _records) in enumerate(
                         self._rendered_groups
                     )
                     if group_card is self._drag_target_group
