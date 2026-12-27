@@ -33,7 +33,9 @@ class DictionaryViewer:
         self._active_editor: tk.Entry | None = None
         self._dragged_record: dict[object, object] | None = None
         self._dragged_card: ttk.Frame | None = None
+        self._drag_placeholder: ttk.Frame | None = None
         self._drag_origin_y = 0
+        self._drag_pointer_offset = 0
         self._drag_active = False
 
         self._configure_style()
@@ -80,6 +82,19 @@ class DictionaryViewer:
             bordercolor=colors["accent"],
             relief="solid",
             borderwidth=2,
+            padding=8,
+        )
+        style.configure(
+            "DropPlaceholder.TFrame",
+            background=colors["selection"],
+            bordercolor=colors["accent"],
+            relief="solid",
+            borderwidth=2,
+        )
+        style.configure(
+            "DropPlaceholder.TLabel",
+            background=colors["selection"],
+            foreground=colors["foreground"],
             padding=8,
         )
         style.configure("CardHeader.TFrame", background=colors["heading"])
@@ -409,25 +424,75 @@ class DictionaryViewer:
         self._dragged_record = dictionary
         self._dragged_card = card
         self._drag_origin_y = event.y_root
+        self._drag_pointer_offset = event.y_root - card.winfo_rooty()
         self._drag_active = False
 
     def _update_card_drag(self, event: tk.Event) -> None:
         if self._dragged_card is None:
             return
-        if abs(event.y_root - self._drag_origin_y) >= 5:
+        if not self._drag_active and abs(event.y_root - self._drag_origin_y) >= 5:
             self._drag_active = True
             self._dragged_card.configure(style="Dragging.TFrame")
+            self._drag_placeholder = ttk.Frame(
+                self.working_cards,
+                style="DropPlaceholder.TFrame",
+                height=self._dragged_card.winfo_height(),
+            )
+            self._drag_placeholder.pack_propagate(False)
+            ttk.Label(
+                self._drag_placeholder,
+                text="Drop here",
+                style="DropPlaceholder.TLabel",
+                anchor="center",
+            ).pack(fill="both", expand=True)
+            self._drag_placeholder.pack(
+                fill="x", padx=3, pady=5, before=self._dragged_card
+            )
+            self._dragged_card.pack_forget()
+
+        if self._drag_active and self._dragged_card is not None:
+            pointer_y = self.working_canvas.canvasy(
+                event.y_root - self.working_canvas.winfo_rooty()
+            )
+            self._dragged_card.place(
+                x=0,
+                y=pointer_y - self._drag_pointer_offset,
+                width=self.working_cards.winfo_width(),
+            )
+            self._move_drop_placeholder(event.y_root)
+
+    def _move_drop_placeholder(self, pointer_y: int) -> None:
+        placeholder = self._drag_placeholder
+        if placeholder is None:
+            return
+        cards = [
+            card
+            for card in self.working_cards.pack_slaves()
+            if card is not placeholder
+        ]
+        target = next(
+            (
+                card
+                for card in cards
+                if pointer_y < card.winfo_rooty() + card.winfo_height() / 2
+            ),
+            None,
+        )
+        placeholder.pack_forget()
+        if target is None:
+            placeholder.pack(fill="x", padx=3, pady=5)
+        else:
+            placeholder.pack(fill="x", padx=3, pady=5, before=target)
 
     def _finish_card_drag(self, event: tk.Event) -> None:
-        if self._drag_active and self._dragged_record is not None:
-            cards = list(self.working_cards.winfo_children())
-            target_index = len(cards) - 1
-            for index, card in enumerate(cards):
-                midpoint = card.winfo_rooty() + card.winfo_height() / 2
-                if event.y_root < midpoint:
-                    target_index = index
-                    break
-
+        if (
+            self._drag_active
+            and self._dragged_record is not None
+            and self._drag_placeholder is not None
+        ):
+            target_index = self.working_cards.pack_slaves().index(
+                self._drag_placeholder
+            )
             timeline = [
                 dictionary
                 for _index, dictionary in sort_dictionaries_by_timestamp(self._working)
@@ -437,15 +502,19 @@ class DictionaryViewer:
                 for index, dictionary in enumerate(timeline)
                 if dictionary is self._dragged_record
             )
+            self._drag_placeholder.destroy()
+            self._drag_placeholder = None
+            if self._dragged_card is not None:
+                self._dragged_card.place_forget()
+                self._dragged_card.pack(fill="x", padx=3, pady=5)
             if source_index != target_index:
                 self._working = move_dictionaries_by_timestamp(
                     self._working, source_index, target_index
                 )
-                self._refresh_cards()
-            elif self._dragged_card is not None:
-                self._dragged_card.configure(style="Card.TFrame")
+            self._refresh_cards()
         self._dragged_record = None
         self._dragged_card = None
+        self._drag_placeholder = None
         self._drag_active = False
 
     @staticmethod
