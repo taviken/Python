@@ -75,6 +75,17 @@ class DictionaryViewer:
         self.root.configure(bg=colors["background"])
 
     def _build_layout(self) -> None:
+        self.theme_var = tk.StringVar(value=self.current_theme)
+        menubar = tk.Menu(self.root)
+        settings_menu = tk.Menu(menubar, tearoff=False)
+        self.theme_menu = tk.Menu(settings_menu, tearoff=False)
+        settings_menu.add_cascade(label="Theme", menu=self.theme_menu)
+        settings_menu.add_separator()
+        settings_menu.add_command(label="Reload themes", command=self._reload_themes)
+        menubar.add_cascade(label="Settings", menu=settings_menu)
+        self.root.configure(menu=menubar)
+        self._populate_theme_menu()
+
         header = ttk.Frame(self.root, padding=(16, 12))
         header.pack(fill="x")
         ttk.Label(
@@ -84,24 +95,11 @@ class DictionaryViewer:
             side="right", padx=(8, 0)
         )
         ttk.Button(header, text="Save as…", command=self.save_file).pack(side="right")
-        ttk.Button(header, text="Reload themes", command=self._reload_themes).pack(
-            side="right", padx=(0, 8)
-        )
-        self.theme_var = tk.StringVar(value=self.current_theme)
-        self.theme_picker = ttk.Combobox(
-            header,
-            textvariable=self.theme_var,
-            values=tuple(self.themes),
-            state="readonly",
-            width=12,
-        )
-        self.theme_picker.pack(side="right", padx=(0, 8))
-        self.theme_picker.bind("<<ComboboxSelected>>", self._select_theme)
-        ttk.Label(header, text="Theme").pack(side="right", padx=(0, 6))
 
         self.path_label = ttk.Label(
             self.root,
             text="Open a text file with one Python dictionary per line",
+            foreground=self.themes[self.current_theme]["muted"],
         )
         self.path_label.pack(anchor="w", padx=16, pady=(0, 10))
 
@@ -122,7 +120,17 @@ class DictionaryViewer:
         self.working_tree = self._create_tree(right)
         self.working_tree.bind("<Double-1>", self._begin_edit)
 
-    def _select_theme(self, _event: tk.Event | None = None) -> None:
+    def _populate_theme_menu(self) -> None:
+        self.theme_menu.delete(0, tk.END)
+        for theme_name in self.themes:
+            self.theme_menu.add_radiobutton(
+                label=theme_name,
+                variable=self.theme_var,
+                value=theme_name,
+                command=self._select_theme,
+            )
+
+    def _select_theme(self) -> None:
         selected = self.theme_var.get()
         if selected in self.themes:
             self.current_theme = selected
@@ -140,7 +148,7 @@ class DictionaryViewer:
         if self.current_theme not in themes:
             self.current_theme = next(iter(themes))
         self.theme_var.set(self.current_theme)
-        self.theme_picker.configure(values=tuple(themes))
+        self._populate_theme_menu()
         self._select_theme()
 
     @staticmethod
