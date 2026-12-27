@@ -1,0 +1,3 @@
+{'timestamp': '2026-12-27T09:33:34.958636', 'event': {'id': 2, 'payload': {'foo': 42, 'bar': 'baz'}}}
+{'timestamp': '2026-12-27T09:33:35.958636', 'event': {'id': 1, 'payload': {'foo': 42, 'bar': 'baz'}}}
+{'timestamp': '2026-12-27T09:33:36.958636', 'event': {'id': 3, 'payload': {'foo': 42, 'bar': 'baz'}}}

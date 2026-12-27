@@ -1,0 +1,472 @@
+"""Parsing, inspection, filtering, and sorting helpers for dict_viewer."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import pprint
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, List, Optional, Tuple
+
+
+_MISSING = object()
+
+
+@dataclass
+class ParseError:
+    line_number: int
+    message: str
+    snippet: str = ""
+
+
+@dataclass
+class LoadResult:
+    records: List[Any]
+    source_name: str
+    source_path: Optional[str] = None
+    is_single_document: bool = False
+    format_detected: str = "unknown"
+    errors: List[ParseError] = field(default_factory=list)
+    total_lines: int = 0
+
+
+def _parse_single_value(text: str) -> Tuple[Any, str]:
+    """Parse one complete value as JSON or a Python literal."""
+    try:
+        return json.loads(text), "json"
+    except Exception:
+        pass
+    value = ast.literal_eval(text)
+    return value, "python"
+
+
+def _is_mapping_or_sequence(value: Any) -> bool:
+    return isinstance(value, (dict, list, tuple, set, frozenset))
+
+
+def parse_text(
+    text: str,
+    source_name: str = "<memory>",
+    source_path: Optional[str] = None,
+) -> LoadResult:
+    """Parse text containing Python dict literals, JSON, JSONL, or dict-per-line."""
+    stripped = text.strip()
+    if not stripped:
+        return LoadResult(
+            records=[],
+            source_name=source_name,
+            source_path=source_path,
+            format_detected="empty",
+            total_lines=0,
+        )
+
+    lines = text.splitlines()
+    # Try whole-document parse first for single dicts, JSON arrays, or pretty-printed objects.
+    try:
+        doc, fmt = _parse_single_value(stripped)
+        if isinstance(doc, list):
+            return LoadResult(
+                records=doc,
+                source_name=source_name,
+                source_path=source_path,
+                is_single_document=False,
+                format_detected=f"{fmt}-list",
+                total_lines=len(lines),
+            )
+        return LoadResult(
+            records=[doc],
+            source_name=source_name,
+            source_path=source_path,
+            is_single_document=True,
+            format_detected=f"{fmt}-object",
+            total_lines=len(lines),
+        )
+    except Exception:
+        pass
+
+    return _parse_lines(lines, source_name=source_name, source_path=source_path)
+
+
+def _parse_lines(
+    lines: Iterable[str],
+    source_name: str,
+    source_path: Optional[str] = None,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    total_bytes: int = 0,
+    bytes_counter: Optional[Callable[[], int]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> LoadResult:
+    records: List[Any] = []
+    errors: List[ParseError] = []
+    total_lines = 0
+    py_hits = 0
+    json_hits = 0
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        if cancel_check and (line_no % 500 == 0) and cancel_check():
+            break
+
+        total_lines = line_no
+        s = raw_line.strip()
+        if not s:
+            continue
+
+        parsed = False
+        # Fast path: line starts with '{' and uses single quotes -> try ast.literal_eval first.
+        # Double quotes -> try json.loads first.
+        prefer_python = "'" in s and '"' not in s
+        if prefer_python:
+            try:
+                records.append(ast.literal_eval(s))
+                py_hits += 1
+                parsed = True
+            except Exception as py_err:
+                try:
+                    records.append(json.loads(s))
+                    json_hits += 1
+                    parsed = True
+                except Exception:
+                    errors.append(
+                        ParseError(
+                            line_number=line_no,
+                            message=str(py_err),
+                            snippet=s[:120],
+                        )
+                    )
+        else:
+            try:
+                records.append(json.loads(s))
+                json_hits += 1
+                parsed = True
+            except Exception:
+                try:
+                    records.append(ast.literal_eval(s))
+                    py_hits += 1
+                    parsed = True
+                except Exception as py_err:
+                    errors.append(
+                        ParseError(
+                            line_number=line_no,
+                            message=str(py_err),
+                            snippet=s[:120],
+                        )
+                    )
+
+        if parsed and progress_cb and line_no % 1000 == 0:
+            done = bytes_counter() if bytes_counter else line_no
+            progress_cb(done, total_bytes)
+
+    if py_hits and json_hits:
+        fmt = "mixed-lines"
+    elif py_hits:
+        fmt = "python-lines"
+    elif json_hits:
+        fmt = "jsonl"
+    else:
+        fmt = "unknown"
+
+    return LoadResult(
+        records=records,
+        source_name=source_name,
+        source_path=source_path,
+        is_single_document=False,
+        format_detected=fmt,
+        errors=errors,
+        total_lines=total_lines,
+    )
+
+
+def load_file(
+    path: str,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    encoding: str = "utf-8",
+) -> LoadResult:
+    """Load dictionaries/records from a file efficiently.
+
+    Streams line-by-line for line-delimited files (including large 50k+ line files),
+    falling back to whole-document parsing for single/pretty-printed JSON or Python dicts.
+    """
+    abs_path = os.path.abspath(path)
+    source_name = os.path.basename(abs_path)
+    file_size = os.path.getsize(abs_path)
+
+    if file_size == 0:
+        return LoadResult(
+            records=[],
+            source_name=source_name,
+            source_path=abs_path,
+            format_detected="empty",
+            total_lines=0,
+        )
+
+    # Peek at the first non-empty line to decide whether to stream directly.
+    first_nonempty = ""
+    with open(abs_path, "r", encoding=encoding, errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if s:
+                first_nonempty = s
+                break
+
+    # If the first non-empty line itself parses cleanly as a complete dict/list/value,
+    # stream the file line by line (handles large.txt without loading full raw text).
+    if first_nonempty:
+        try:
+            _parse_single_value(first_nonempty)
+            is_single_line_records = True
+        except Exception:
+            is_single_line_records = False
+    else:
+        is_single_line_records = False
+
+    if is_single_line_records:
+        with open(abs_path, "r", encoding=encoding, errors="replace") as fh:
+            def _bytes_read() -> int:
+                try:
+                    return fh.tell()
+                except Exception:
+                    return 0
+
+            result = _parse_lines(
+                fh,
+                source_name=source_name,
+                source_path=abs_path,
+                progress_cb=progress_cb,
+                total_bytes=file_size,
+                bytes_counter=_bytes_read,
+                cancel_check=cancel_check,
+            )
+
+        # If there was exactly one record and no errors, treat it as a single document
+        # so the tree starts directly at its keys instead of wrapping in [0].
+        if len(result.records) == 1 and not result.errors:
+            if isinstance(result.records[0], list):
+                result.records = result.records[0]
+                result.is_single_document = False
+                result.format_detected = result.format_detected.replace("-lines", "-list")
+            else:
+                result.is_single_document = True
+                result.format_detected = result.format_detected.replace("-lines", "-object")
+        return result
+
+    with open(abs_path, "r", encoding=encoding, errors="replace") as fh:
+        text = fh.read()
+    return parse_text(text, source_name=source_name, source_path=abs_path)
+
+
+def type_name(value: Any) -> str:
+    if value is None:
+        return "None"
+    return type(value).__name__
+
+
+def summarize_value(value: Any, max_len: int = 120) -> str:
+    """Create a concise single-line preview for Treeview display."""
+    if isinstance(value, dict):
+        n = len(value)
+        if n == 0:
+            return "{}"
+        keys = list(value.keys())
+        preview_parts = []
+        for k in keys[:5]:
+            v = value[k]
+            if isinstance(v, (dict, list, tuple, set, frozenset)):
+                v_str = "{...}" if isinstance(v, dict) else f"[{len(v)}]"
+            else:
+                v_str = repr(v)
+                if len(v_str) > 24:
+                    v_str = v_str[:21] + "..."
+            preview_parts.append(f"{k}: {v_str}")
+        suffix = ", ..." if n > 5 else ""
+        text = "{" + ", ".join(preview_parts) + suffix + "}"
+        return text if len(text) <= max_len else text[: max_len - 3] + "..."
+
+    if isinstance(value, (list, tuple)):
+        n = len(value)
+        open_b, close_b = ("[", "]") if isinstance(value, list) else ("(", ")")
+        if n == 0:
+            return f"{open_b}{close_b}"
+        preview_parts = []
+        for item in value[:5]:
+            if isinstance(item, dict):
+                preview_parts.append(f"{{...({len(item)})}}")
+            elif isinstance(item, (list, tuple)):
+                preview_parts.append(f"[{len(item)}]")
+            else:
+                s = repr(item)
+                preview_parts.append(s if len(s) <= 20 else s[:17] + "...")
+        suffix = ", ..." if n > 5 else ""
+        text = f"{open_b}{', '.join(preview_parts)}{suffix}{close_b}"
+        return text if len(text) <= max_len else text[: max_len - 3] + "..."
+
+    if isinstance(value, (set, frozenset)):
+        return f"{type_name(value)} ({len(value)} items)"
+
+    if isinstance(value, str):
+        compact = value.replace("\r\n", "\\n").replace("\n", "\\n").replace("\t", "\\t")
+        if len(compact) > max_len:
+            return compact[: max_len - 3] + "..."
+        return compact
+
+    text = repr(value)
+    return text if len(text) <= max_len else text[: max_len - 3] + "..."
+
+
+def format_value(value: Any, mode: str = "python", width: int = 88) -> str:
+    """Format a value for the detail inspector pane."""
+    if mode == "json":
+        try:
+            return json.dumps(value, indent=2, ensure_ascii=False, default=str)
+        except Exception:
+            return pprint.pformat(value, indent=2, width=width, sort_dicts=False)
+    if mode == "compact":
+        return repr(value)
+    return pprint.pformat(value, indent=2, width=width, sort_dicts=False)
+
+
+def iter_children(value: Any) -> Iterable[Tuple[str, Any]]:
+    """Yield (label, child_value) pairs for container types."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield str(k), v
+    elif isinstance(value, (list, tuple)):
+        for idx, v in enumerate(value):
+            yield f"[{idx}]", v
+    elif isinstance(value, (set, frozenset)):
+        for idx, v in enumerate(value):
+            yield f"[{idx}]", v
+
+
+def is_expandable(value: Any) -> bool:
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return len(value) > 0
+    return False
+
+
+def discover_paths(
+    records: List[Any],
+    sample_size: int = 200,
+    max_depth: int = 5,
+    max_paths: int = 100,
+) -> List[str]:
+    """Collect dot-separated key paths from a sample of records for sorting/filtering."""
+    seen = set()
+    ordered: List[str] = []
+
+    def _walk(obj: Any, prefix: str, depth: int) -> None:
+        if depth > max_depth or len(ordered) >= max_paths:
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                key_str = str(k)
+                path = f"{prefix}.{key_str}" if prefix else key_str
+                if path not in seen:
+                    seen.add(path)
+                    ordered.append(path)
+                    if len(ordered) >= max_paths:
+                        return
+                if isinstance(v, dict):
+                    _walk(v, path, depth + 1)
+
+    for rec in records[:sample_size]:
+        _walk(rec, "", 0)
+        if len(ordered) >= max_paths:
+            break
+    return ordered
+
+
+def get_by_path(obj: Any, dot_path: str) -> Any:
+    """Resolve a dot-separated path (e.g. 'event.id' or 'items.0.name') against obj."""
+    if not dot_path:
+        return obj
+    cur = obj
+    for part in dot_path.split("."):
+        if isinstance(cur, dict):
+            if part in cur:
+                cur = cur[part]
+            else:
+                # Match non-string dict keys by their string form.
+                found = False
+                for k, v in cur.items():
+                    if str(k) == part:
+                        cur = v
+                        found = True
+                        break
+                if not found:
+                    return _MISSING
+        elif isinstance(cur, (list, tuple)):
+            idx_str = part.strip("[]")
+            try:
+                cur = cur[int(idx_str)]
+            except (ValueError, IndexError):
+                return _MISSING
+        else:
+            return _MISSING
+    return cur
+
+
+def make_sort_key(dot_path: str) -> Callable[[Any], Tuple[int, int, Any]]:
+    """Build a total-order sort key tolerant of missing or mixed-type values."""
+    def _key(record: Any) -> Tuple[int, int, Any]:
+        val = get_by_path(record, dot_path)
+        if val is _MISSING or val is None:
+            return (2, 0, "")
+        if isinstance(val, bool):
+            return (0, 0, int(val))
+        if isinstance(val, (int, float)):
+            return (0, 0, val)
+        if isinstance(val, str):
+            return (0, 1, val.lower())
+        return (1, 0, str(val))
+
+    return _key
+
+
+def _contains_match(value: Any, needle: str, case_sensitive: bool) -> bool:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            ks = str(k)
+            if not case_sensitive:
+                ks = ks.lower()
+            if needle in ks or _contains_match(v, needle, case_sensitive):
+                return True
+        return False
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_match(item, needle, case_sensitive) for item in value)
+    text = str(value)
+    if not case_sensitive:
+        text = text.lower()
+    return needle in text
+
+
+def matches_query(
+    record: Any,
+    query: str,
+    key_path: str = "",
+    case_sensitive: bool = False,
+) -> bool:
+    """Return True if record matches the search query (optionally scoped to key_path)."""
+    if not query:
+        return True
+    needle = query if case_sensitive else query.lower()
+    if key_path:
+        target = get_by_path(record, key_path)
+        if target is _MISSING:
+            return False
+        return _contains_match(target, needle, case_sensitive)
+    return _contains_match(record, needle, case_sensitive)
+
+
+def format_path_segment(parent_path: str, label: str) -> str:
+    """Join a dot-path cleanly with either dict key or [index] segment."""
+    if label.startswith("[") and label.endswith("]"):
+        return f"{parent_path}{label}"
+    if not parent_path:
+        return label
+    return f"{parent_path}.{label}"
+
+
+def is_container(value: Any) -> bool:
+    return _is_mapping_or_sequence(value)

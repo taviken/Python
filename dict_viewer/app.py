@@ -1,1105 +1,1141 @@
+"""Pure-Python tkinter / ttk viewer for dictionaries and dict-per-line files."""
+
 from __future__ import annotations
 
-from copy import deepcopy
-from pathlib import Path
+import json
+import math
+import os
+import queue
+import sys
+import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-import zlib
+from typing import Any, Dict, List, Optional, Tuple
 
-from .data import (
-    flatten_dictionary_items,
-    group_dictionaries_by_timestamp,
-    move_dictionary_to_group,
-    move_timestamp_group,
-    parse_dictionaries,
-    parse_edited_value,
-    sort_dictionaries_by_timestamp,
-    serialize_dictionaries,
-    timestamp_sort_key,
-)
-from .project_session import parse_session, serialize_session
-from .theme import load_themes
+try:
+    from .data_loader import (
+        LoadResult,
+        discover_paths,
+        format_path_segment,
+        format_value,
+        is_expandable,
+        iter_children,
+        load_file,
+        make_sort_key,
+        matches_query,
+        summarize_value,
+        type_name,
+    )
+except ImportError:
+    from data_loader import (  # type: ignore[no-redef]
+        LoadResult,
+        discover_paths,
+        format_path_segment,
+        format_value,
+        is_expandable,
+        iter_children,
+        load_file,
+        make_sort_key,
+        matches_query,
+        summarize_value,
+        type_name,
+    )
 
 
-SOURCE_PAGE_SIZE = 50
-TIMELINE_GROUPS_PER_PAGE = 20
-DICTIONARIES_PER_GROUP_PAGE = 10
+_PLACEHOLDER_TAG = "__placeholder__"
+_MAX_RECENT = 8
+_MAX_EXPAND_NODES = 1500
+_PAGE_SIZES = ("100", "250", "500", "1000", "5000")
+_ORIGINAL_ORDER = "<original order>"
+_ALL_KEYS = "<all keys>"
 
 
-class DictionaryViewer:
-    def __init__(self, root: tk.Tk) -> None:
+class _NodeMeta:
+    __slots__ = ("key_label", "path", "value", "loaded", "is_record_root")
+
+    def __init__(
+        self,
+        key_label: str,
+        path: str,
+        value: Any,
+        loaded: bool = False,
+        is_record_root: bool = False,
+    ) -> None:
+        self.key_label = key_label
+        self.path = path
+        self.value = value
+        self.loaded = loaded
+        self.is_record_root = is_record_root
+
+
+class DictViewerApp:
+    """Interactive tkinter/ttk viewer for nested dicts and large dict-per-line files."""
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        initial_path: Optional[str] = None,
+        initial_data: Any = None,
+        title: str = "Dict Viewer",
+    ) -> None:
         self.root = root
-        self.root.title("Dictionary Viewer")
-        self.root.geometry("1100x680")
-        self.root.minsize(760, 420)
+        self.base_title = title
+        self.root.title(title)
+        self.root.geometry("1120x700")
+        self.root.minsize(760, 460)
 
-        self.themes = load_themes()
-        self.current_theme = next(iter(self.themes))
-        self._source: list[dict[object, object]] = []
-        self._working: list[dict[object, object]] = []
-        self._source_sorted: list[tuple[int, dict[object, object]]] = []
-        self._working_groups: list[
-            tuple[float, list[tuple[int, dict[object, object]]]]
-        ] = []
-        self._source_page = 0
-        self._working_page = 0
-        self._group_child_pages: dict[float, int] = {}
-        self._active_editor: tk.Entry | None = None
-        self._dragged_group: list[dict[object, object]] | None = None
-        self._dragged_record: dict[object, object] | None = None
-        self._dragged_card: ttk.Frame | None = None
-        self._drag_placeholder: ttk.Frame | None = None
-        self._drag_placeholder_parent: ttk.Frame | None = None
-        self._drag_ghost: tk.Toplevel | None = None
-        self._drag_kind: str | None = None
-        self._drag_target_group: ttk.Frame | None = None
-        self._drag_origin_y = 0
-        self._drag_active = False
-        self._rendered_groups: list[
-            tuple[ttk.Frame, ttk.Frame, list[dict[object, object]], int]
-        ] = []
-        self._rendered_group_children: dict[
-            ttk.Frame, list[tuple[ttk.Frame, dict[object, object]]]
-        ] = {}
-        self._rendered_group_child_offsets: dict[ttk.Frame, int] = {}
-        self._rendered_group_pagers: dict[ttk.Frame, ttk.Frame] = {}
-        self._timeline_markers: list[
-            tuple[tk.Canvas, ttk.Frame, ttk.Frame, object]
-        ] = []
+        # Data state
+        self._records: List[Any] = []
+        self._filtered_indices: List[int] = []
+        self._is_single_document: bool = False
+        self._source_name: str = ""
+        self._source_path: Optional[str] = None
+        self._format_detected: str = ""
+        self._parse_errors: List[Any] = []
+        self._discovered_paths: List[str] = []
+        self._recent_files: List[str] = []
+
+        # Tree item metadata map: item_id -> _NodeMeta
+        self._nodes: Dict[str, _NodeMeta] = {}
+        self._selected_meta: Optional[_NodeMeta] = None
+
+        # Pagination / filter / sort state
+        self._page_size_var = tk.StringVar(value="500")
+        self._page_index = 0
+        self._page_entry_var = tk.StringVar(value="1")
+        self._page_total_var = tk.StringVar(value="/ 1")
+        self._search_var = tk.StringVar()
+        self._key_filter_var = tk.StringVar(value=_ALL_KEYS)
+        self._case_sensitive_var = tk.BooleanVar(value=False)
+        self._sort_field_var = tk.StringVar(value=_ORIGINAL_ORDER)
+        self._sort_desc = False
+        self._detail_mode_var = tk.StringVar(value="python")
+        self._wrap_var = tk.BooleanVar(value=True)
+
+        # Status / async load state
+        self._status_var = tk.StringVar(value="Ready — open a file to inspect dictionaries.")
+        self._meta_var = tk.StringVar(value="No selection")
+        self._path_var = tk.StringVar(value="")
+        self._match_var = tk.StringVar(value="")
+        self._load_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._loading = False
+        self._cancel_load = False
+        self._filter_after_id: Optional[str] = None
+        self._last_parse_ms: Optional[float] = None
+        self._load_token = 0
 
         self._configure_style()
-        self._build_layout()
+        self._build_menu()
+        self._build_ui()
+        self._bind_shortcuts()
 
+        # Start queue polling loop
+        self.root.after(40, self._poll_load_queue)
+
+        if initial_data is not None:
+            self.load_data(initial_data, source_name=title)
+        elif initial_path:
+            self.open_file(initial_path)
+
+    # ------------------------------------------------------------------
+    # Styling & Layout
+    # ------------------------------------------------------------------
     def _configure_style(self) -> None:
-        colors = self.themes[self.current_theme]
         style = ttk.Style(self.root)
-        style.theme_use("clam")
+        available = style.theme_names()
+        if "clam" in available:
+            style.theme_use("clam")
+
+        self._ui_font = ("Segoe UI", 9)
+        self._ui_font_bold = ("Segoe UI", 9, "bold")
+        self._mono_font = ("Consolas", 10)
+        if sys.platform == "darwin":
+            self._ui_font = ("SF Pro Text", 12)
+            self._ui_font_bold = ("SF Pro Text", 12, "bold")
+            self._mono_font = ("Menlo", 11)
+        elif sys.platform.startswith("linux"):
+            self._ui_font = ("DejaVu Sans", 9)
+            self._ui_font_bold = ("DejaVu Sans", 9, "bold")
+            self._mono_font = ("DejaVu Sans Mono", 10)
+
+        bg = "#f5f6f8"
+        surface = "#ffffff"
+        border = "#d4d8df"
+        accent = "#2563eb"
+        text = "#1f2937"
+
+        self.root.configure(bg=bg)
+        style.configure(".", font=self._ui_font, background=bg, foreground=text)
+        style.configure("TFrame", background=bg)
+        style.configure("Surface.TFrame", background=surface)
+        style.configure("TLabel", background=bg, foreground=text)
+        style.configure("Muted.TLabel", background=bg, foreground="#5b6472")
+        style.configure("Path.TLabel", background=surface, foreground="#1d4ed8", font=self._mono_font)
+        style.configure("Meta.TLabel", background=surface, foreground="#4b5563")
+        style.configure("TButton", padding=(8, 3))
+        style.configure("Toolbar.TButton", padding=(7, 2))
+        style.configure("Status.TFrame", background="#eaedf2")
+        style.configure("Status.TLabel", background="#eaedf2", foreground="#374151")
         style.configure(
-            ".",
-            background=colors["background"],
-            foreground=colors["foreground"],
-            fieldbackground=colors["panel"],
-            bordercolor=colors["border"],
-            font=("TkDefaultFont", 10),
-        )
-        style.configure("TFrame", background=colors["background"])
-        style.configure("Panel.TFrame", background=colors["panel"])
-        style.configure(
-            "TLabel",
-            background=colors["background"],
-            foreground=colors["foreground"],
-        )
-        style.configure("Muted.TLabel", foreground=colors["muted"])
-        style.configure(
-            "TButton",
-            background=colors["button"],
-            foreground=colors["foreground"],
-            padding=(10, 6),
-        )
-        style.map("TButton", background=[("active", colors["button_active"])])
-        style.configure(
-            "Card.TFrame",
-            background=colors["panel"],
-            bordercolor=colors["border"],
-            relief="solid",
-            borderwidth=2,
-            padding=12,
-        )
-        style.configure(
-            "NestedCard.TFrame",
-            background=colors["panel"],
-            bordercolor=colors["border"],
-            relief="solid",
-            borderwidth=2,
-            padding=10,
-        )
-        style.configure("CardRow.TFrame", background=colors["panel"])
-        style.configure(
-            "DropPlaceholder.TFrame",
-            background=colors["selection"],
-            bordercolor=colors["accent"],
-            relief="solid",
-            borderwidth=2,
-        )
-        style.configure(
-            "DropPlaceholder.TLabel",
-            background=colors["selection"],
-            foreground=colors["foreground"],
-            padding=8,
-        )
-        style.configure("CardHeader.TFrame", background=colors["heading"])
-        style.configure(
-            "CardHeader.TLabel",
-            background=colors["heading"],
-            foreground=colors["foreground"],
-            padding=8,
-        )
-        style.configure(
-            "CardKey.TLabel",
-            background=colors["panel"],
-            foreground=colors["muted"],
-        )
-        style.configure(
-            "CardValue.TLabel",
-            background=colors["panel"],
-            foreground=colors["foreground"],
-        )
-        self.root.configure(bg=colors["background"])
-        if hasattr(self, "source_canvas"):
-            self.source_canvas.configure(bg=colors["panel"])
-            self.working_canvas.configure(bg=colors["panel"])
-            for marker, group_card, header, timestamp in self._timeline_markers:
-                marker.configure(bg=colors["panel"])
-                self._draw_timeline_marker(
-                    marker, group_card, header, timestamp
-                )
-
-    def _build_layout(self) -> None:
-        self.theme_var = tk.StringVar(value=self.current_theme)
-        menubar = tk.Menu(self.root)
-        file_menu = tk.Menu(menubar, tearoff=False)
-        file_menu.add_command(label="Open project session…", command=self.open_session)
-        file_menu.add_command(label="Save project session…", command=self.save_session)
-        file_menu.add_separator()
-        file_menu.add_command(
-            label="Open editable dictionaries…", command=self.open_file
-        )
-        file_menu.add_command(
-            label="Save edited dictionaries as…", command=self.save_file
-        )
-        menubar.add_cascade(label="File", menu=file_menu)
-        settings_menu = tk.Menu(menubar, tearoff=False)
-        self.theme_menu = tk.Menu(settings_menu, tearoff=False)
-        settings_menu.add_cascade(label="Theme", menu=self.theme_menu)
-        settings_menu.add_separator()
-        settings_menu.add_command(label="Reload themes", command=self._reload_themes)
-        menubar.add_cascade(label="Settings", menu=settings_menu)
-        self.root.configure(menu=menubar)
-        self._populate_theme_menu()
-
-        header = ttk.Frame(self.root, padding=(16, 12))
-        header.pack(fill="x")
-        ttk.Label(
-            header, text="Dictionary Viewer", font=("TkDefaultFont", 16, "bold")
-        ).pack(side="left")
-        ttk.Button(header, text="Open editable…", command=self.open_file).pack(
-            side="right", padx=(8, 0)
-        )
-        ttk.Button(header, text="Save as…", command=self.save_file).pack(side="right")
-
-        self.path_label = ttk.Label(
-            self.root,
-            text="Open a text file with one Python dictionary per line",
-            foreground=self.themes[self.current_theme]["muted"],
-        )
-        self.path_label.pack(anchor="w", padx=16, pady=(0, 10))
-
-        panes = ttk.Panedwindow(self.root, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=16, pady=(0, 16))
-        left = ttk.Frame(panes, style="Panel.TFrame", padding=10)
-        right = ttk.Frame(panes, style="Panel.TFrame", padding=10)
-        panes.add(left, weight=1)
-        panes.add(right, weight=1)
-
-        source_header = ttk.Frame(left, style="Panel.TFrame")
-        source_header.pack(fill="x", pady=(0, 8))
-        ttk.Label(
-            source_header,
-            text="Source · read only · timeline",
-            font=("TkDefaultFont", 11, "bold"),
-        ).pack(side="left")
-        ttk.Button(source_header, text="Clear", command=self.clear_source).pack(
-            side="right"
-        )
-        ttk.Button(
-            source_header, text="Import…", command=self.import_source_file
-        ).pack(side="right", padx=(0, 8))
-        source_navigation = ttk.Frame(left, style="Panel.TFrame")
-        source_navigation.pack(fill="x", pady=(0, 8))
-        self.source_previous_button = ttk.Button(
-            source_navigation,
-            text="Previous",
-            command=lambda: self._change_source_page(-1),
-        )
-        self.source_previous_button.pack(side="left")
-        self.source_page_label = ttk.Label(source_navigation, style="Muted.TLabel")
-        self.source_page_label.pack(side="left", padx=8)
-        self.source_next_button = ttk.Button(
-            source_navigation,
-            text="Next",
-            command=lambda: self._change_source_page(1),
-        )
-        self.source_next_button.pack(side="left")
-
-        working_header = ttk.Frame(right, style="Panel.TFrame")
-        working_header.pack(fill="x", pady=(0, 8))
-        ttk.Label(
-            working_header,
-            text="Editable timeline · timestamp groups",
-            font=("TkDefaultFont", 11, "bold"),
-        ).pack(side="left")
-        self.working_previous_button = ttk.Button(
-            working_header,
-            text="Previous",
-            command=lambda: self._change_working_page(-1),
-        )
-        self.working_previous_button.pack(side="right")
-        self.working_page_label = ttk.Label(
-            working_header, style="Muted.TLabel", anchor="e"
-        )
-        self.working_page_label.pack(side="right", padx=8)
-        self.working_next_button = ttk.Button(
-            working_header,
-            text="Next",
-            command=lambda: self._change_working_page(1),
-        )
-        self.working_next_button.pack(side="right")
-        self.source_canvas, self.source_cards = self._create_card_list(left)
-        self.working_canvas, self.working_cards = self._create_card_list(right)
-        self._update_source_page_controls()
-        self._update_working_page_controls()
-
-    def _populate_theme_menu(self) -> None:
-        self.theme_menu.delete(0, tk.END)
-        for theme_name in self.themes:
-            self.theme_menu.add_radiobutton(
-                label=theme_name,
-                variable=self.theme_var,
-                value=theme_name,
-                command=self._select_theme,
-            )
-
-    def _select_theme(self) -> None:
-        selected = self.theme_var.get()
-        if selected in self.themes:
-            self.current_theme = selected
-            self._configure_style()
-            self.path_label.configure(foreground=self.themes[selected]["muted"])
-
-    def _reload_themes(self) -> None:
-        try:
-            themes = load_themes()
-        except ValueError as error:
-            messagebox.showerror("Could not reload themes", str(error), parent=self.root)
-            return
-
-        self.themes = themes
-        if self.current_theme not in themes:
-            self.current_theme = next(iter(themes))
-        self.theme_var.set(self.current_theme)
-        self._populate_theme_menu()
-        self._select_theme()
-
-    def _create_card_list(self, parent: ttk.Frame) -> tuple[tk.Canvas, ttk.Frame]:
-        frame = ttk.Frame(parent, style="Panel.TFrame")
-        frame.pack(fill="both", expand=True)
-        canvas = tk.Canvas(
-            frame,
-            bg=self.themes[self.current_theme]["panel"],
-            highlightthickness=0,
+            "Treeview",
+            background=surface,
+            fieldbackground=surface,
+            foreground=text,
+            rowheight=23,
             borderwidth=0,
+            font=self._mono_font,
         )
-        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
-        cards = ttk.Frame(canvas, style="Panel.TFrame")
-        window = canvas.create_window((0, 0), window=cards, anchor="nw")
-        cards.bind(
-            "<Configure>",
-            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(window, width=event.width),
-        )
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        frame.rowconfigure(0, weight=1)
-        frame.columnconfigure(0, weight=1)
-        return canvas, cards
-
-    def open_file(self) -> None:
-        selected = filedialog.askopenfilename(
-            title="Open editable dictionaries",
-            filetypes=(("Text files", "*.txt *.dict *.pydata"), ("All files", "*")),
-        )
-        if not selected:
-            return
-        path = Path(selected)
-        try:
-            dictionaries = parse_dictionaries(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeError, ValueError) as error:
-            messagebox.showerror("Could not open file", str(error), parent=self.root)
-            return
-
-        self._working = deepcopy(dictionaries)
-        self._working_page = 0
-        self._group_child_pages.clear()
-        self.path_label.configure(text=f"Editable: {path}")
-        self._refresh_cards()
-
-    def import_source_file(self) -> None:
-        selected = filedialog.askopenfilename(
-            title="Import read-only source",
-            filetypes=(("Text files", "*.txt *.dict *.pydata"), ("All files", "*")),
-        )
-        if not selected:
-            return
-        path = Path(selected)
-        try:
-            dictionaries = parse_dictionaries(path.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeError, ValueError) as error:
-            messagebox.showerror("Could not import source", str(error), parent=self.root)
-            return
-
-        self._source = dictionaries
-        self._source_page = 0
-        self._source_sorted = sort_dictionaries_by_timestamp(dictionaries)
-        self.path_label.configure(text=f"Read-only source: {path}")
-        self._render_source_page()
-
-    def clear_source(self) -> None:
-        self._source.clear()
-        self._source_sorted.clear()
-        self._source_page = 0
-        self._render_source_page()
-        self.path_label.configure(text="Read-only source cleared")
-
-    def save_file(self) -> None:
-        if not self._working:
-            messagebox.showinfo("Nothing to save", "Open a dictionary file first.", parent=self.root)
-            return
-        selected = filedialog.asksaveasfilename(
-            title="Save edited dictionaries",
-            defaultextension=".txt",
-            filetypes=(("Text files", "*.txt"), ("All files", "*")),
-        )
-        if not selected:
-            return
-        try:
-            Path(selected).write_text(
-                serialize_dictionaries(self._working), encoding="utf-8"
-            )
-        except (OSError, UnicodeError, ValueError) as error:
-            messagebox.showerror("Could not save file", str(error), parent=self.root)
-            return
-        self.path_label.configure(text=f"Saved: {selected}")
-
-    def save_session(self) -> None:
-        selected = filedialog.asksaveasfilename(
-            title="Save project session",
-            defaultextension=".ndvp",
-            filetypes=(("Dictionary Viewer project sessions", "*.ndvp"), ("All files", "*")),
-        )
-        if not selected:
-            return
-        try:
-            Path(selected).write_bytes(serialize_session(self._source, self._working))
-        except (OSError, TypeError, ValueError, zlib.error) as error:
-            messagebox.showerror("Could not save project session", str(error), parent=self.root)
-            return
-        self.path_label.configure(text=f"Session saved: {selected}")
-
-    def open_session(self) -> None:
-        selected = filedialog.askopenfilename(
-            title="Open project session",
-            filetypes=(("Dictionary Viewer project sessions", "*.ndvp"), ("All files", "*")),
-        )
-        if not selected:
-            return
-        try:
-            source, working = parse_session(Path(selected).read_bytes())
-        except (OSError, ValueError) as error:
-            messagebox.showerror("Could not open project session", str(error), parent=self.root)
-            return
-
-        self._source = source
-        self._working = working
-        self._source_page = 0
-        self._working_page = 0
-        self._group_child_pages.clear()
-        self.path_label.configure(text=f"Session: {selected}")
-        self._refresh_cards()
-
-    def _refresh_cards(self) -> None:
-        self._source_sorted = sort_dictionaries_by_timestamp(self._source)
-        self._working_groups = group_dictionaries_by_timestamp(self._working)
-        self._render_source_page()
-        self._render_working_page()
-
-    def _change_source_page(self, delta: int) -> None:
-        self._source_page += delta
-        self._render_source_page()
-
-    def _change_working_page(self, delta: int) -> None:
-        self._working_page += delta
-        self._render_working_page()
-
-    def _change_group_child_page(self, group_key: float, delta: int) -> None:
-        current_page = self._group_child_pages.get(group_key, 0)
-        self._group_child_pages[group_key] = max(0, current_page + delta)
-        self._render_working_page()
-
-    def _create_group_child_pager(
-        self,
-        group_card: ttk.Frame,
-        group_key: float,
-        page: int,
-        page_count: int,
-        dictionary_count: int,
-    ) -> ttk.Frame:
-        pager = ttk.Frame(group_card, style="CardRow.TFrame")
-        pager.pack(fill="x", pady=(8, 0))
-        previous = ttk.Button(
-            pager,
-            text="Previous",
-            command=lambda: self._change_group_child_page(group_key, -1),
-            state="normal" if page else "disabled",
-        )
-        previous.pack(side="left")
-        first = page * DICTIONARIES_PER_GROUP_PAGE + 1
-        last = min(first + DICTIONARIES_PER_GROUP_PAGE - 1, dictionary_count)
-        ttk.Label(
-            pager,
-            text=f"Dictionaries {first}-{last} of {dictionary_count} · Page {page + 1}/{page_count}",
-            style="Muted.TLabel",
-        ).pack(side="left", padx=8)
-        next_button = ttk.Button(
-            pager,
-            text="Next",
-            command=lambda: self._change_group_child_page(group_key, 1),
-            state="normal" if page + 1 < page_count else "disabled",
-        )
-        next_button.pack(side="left")
-        return pager
-
-    @staticmethod
-    def _page_label(page: int, page_size: int, item_count: int, noun: str) -> str:
-        page_count = max(1, (item_count + page_size - 1) // page_size)
-        if item_count:
-            first = page * page_size + 1
-            last = min(first + page_size - 1, item_count)
-            return f"{noun} {first}-{last} of {item_count} · Page {page + 1}/{page_count}"
-        return f"0 {noun.lower()} · Page 1/1"
-
-    def _update_source_page_controls(self) -> None:
-        page_count = max(
-            1, (len(self._source_sorted) + SOURCE_PAGE_SIZE - 1) // SOURCE_PAGE_SIZE
-        )
-        self._source_page = min(max(0, self._source_page), page_count - 1)
-        self.source_page_label.configure(
-            text=self._page_label(
-                self._source_page,
-                SOURCE_PAGE_SIZE,
-                len(self._source_sorted),
-                "Dictionaries",
-            )
-        )
-        self.source_previous_button.configure(
-            state="normal" if self._source_page else "disabled"
-        )
-        self.source_next_button.configure(
-            state="normal" if self._source_page + 1 < page_count else "disabled"
-        )
-
-    def _update_working_page_controls(self) -> None:
-        page_count = max(
-            1,
-            (len(self._working_groups) + TIMELINE_GROUPS_PER_PAGE - 1)
-            // TIMELINE_GROUPS_PER_PAGE,
-        )
-        self._working_page = min(max(0, self._working_page), page_count - 1)
-        self.working_page_label.configure(
-            text=self._page_label(
-                self._working_page,
-                TIMELINE_GROUPS_PER_PAGE,
-                len(self._working_groups),
-                "Groups",
-            )
-        )
-        self.working_previous_button.configure(
-            state="normal" if self._working_page else "disabled"
-        )
-        self.working_next_button.configure(
-            state="normal" if self._working_page + 1 < page_count else "disabled"
-        )
-
-    def _render_source_page(self) -> None:
-        self._update_source_page_controls()
-        for child in self.source_cards.winfo_children():
-            child.destroy()
-
-        first = self._source_page * SOURCE_PAGE_SIZE
-        for index, dictionary in self._source_sorted[first : first + SOURCE_PAGE_SIZE]:
-            self._create_dictionary_card(
-                self.source_cards, index, dictionary, editable=False, nested=False
-            )
-
-    def _render_working_page(self) -> None:
-        self._update_working_page_controls()
-        for child in self.working_cards.winfo_children():
-            child.destroy()
-        self._rendered_groups.clear()
-        self._rendered_group_children.clear()
-        self._rendered_group_child_offsets.clear()
-        self._rendered_group_pagers.clear()
-        self._timeline_markers.clear()
-
-        valid_group_keys = {key for key, _entries in self._working_groups}
-        self._group_child_pages = {
-            key: page
-            for key, page in self._group_child_pages.items()
-            if key in valid_group_keys
-        }
-        first_group = self._working_page * TIMELINE_GROUPS_PER_PAGE
-        visible_groups = self._working_groups[
-            first_group : first_group + TIMELINE_GROUPS_PER_PAGE
-        ]
-        for local_index, (group_key, entries) in enumerate(visible_groups):
-            group_index = first_group + local_index
-            group = [dictionary for _index, dictionary in entries]
-            row = ttk.Frame(self.working_cards, style="Panel.TFrame")
-            row.pack(fill="x")
-            marker = tk.Canvas(
-                row,
-                width=145,
-                bg=self.themes[self.current_theme]["panel"],
-                highlightthickness=0,
-                borderwidth=0,
-            )
-            marker.pack(side="left", fill="y")
-            group_card = ttk.Frame(row, style="Card.TFrame")
-            group_card.pack(side="left", fill="x", expand=True, padx=(0, 3), pady=8)
-            self._rendered_groups.append((row, group_card, group, group_index))
-            header = ttk.Frame(group_card, style="CardHeader.TFrame")
-            header.pack(fill="x")
-            timestamp = group[0]["timestamp"]
-            self._timeline_markers.append((marker, group_card, header, timestamp))
-            marker.bind(
-                "<Configure>",
-                lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
-                    canvas, card, title, value
-                ),
-            )
-            row.bind(
-                "<Configure>",
-                lambda _event, canvas=marker, card=group_card, title=header, value=timestamp: self._draw_timeline_marker(
-                    canvas, card, title, value
-                ),
-            )
-            count_label = "dictionary" if len(group) == 1 else "dictionaries"
-            ttk.Label(
-                header,
-                text=f"{len(group)} {count_label}",
-                style="CardHeader.TLabel",
-            ).pack(side="left", fill="x", expand=True)
-            move_handle = ttk.Label(
-                header,
-                text="Move group",
-                style="CardHeader.TLabel",
-                cursor="fleur",
-            )
-            move_handle.pack(side="right")
-            move_handle.bind(
-                "<ButtonPress-1>",
-                lambda event, records=group, frame=row: self._start_group_drag(
-                    event, records, frame
-                ),
-            )
-            move_handle.bind("<B1-Motion>", self._update_card_drag)
-            move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
-
-            child_page_count = max(
-                1,
-                (len(entries) + DICTIONARIES_PER_GROUP_PAGE - 1)
-                // DICTIONARIES_PER_GROUP_PAGE,
-            )
-            child_page = min(
-                max(0, self._group_child_pages.get(group_key, 0)),
-                child_page_count - 1,
-            )
-            self._group_child_pages[group_key] = child_page
-            child_start = child_page * DICTIONARIES_PER_GROUP_PAGE
-            visible_entries = entries[
-                child_start : child_start + DICTIONARIES_PER_GROUP_PAGE
-            ]
-            group_children = []
-            for index, dictionary in visible_entries:
-                child_card = self._create_dictionary_card(
-                    group_card,
-                    index,
-                    dictionary,
-                    editable=True,
-                    nested=True,
-                    group_card=group_card,
-                )
-                group_children.append((child_card, dictionary))
-            self._rendered_group_children[group_card] = group_children
-            self._rendered_group_child_offsets[group_card] = child_start
-            if child_page_count > 1:
-                self._rendered_group_pagers[group_card] = (
-                    self._create_group_child_pager(
-                        group_card,
-                        group_key,
-                        child_page,
-                        child_page_count,
-                        len(entries),
-                    )
-                )
-
-    def _create_dictionary_card(
-        self,
-        container: ttk.Frame,
-        index: int,
-        dictionary: dict[object, object],
-        *,
-        editable: bool,
-        nested: bool,
-        group_card: ttk.Frame | None = None,
-    ) -> ttk.Frame:
-        card = ttk.Frame(
-            container,
-            style="NestedCard.TFrame" if nested else "Card.TFrame",
-        )
-        card.pack(fill="x", padx=6 if nested else 3, pady=6 if nested else 8)
-        header = ttk.Frame(card, style="CardHeader.TFrame")
-        header.pack(fill="x")
-        title = (
-            f"Dictionary {index + 1}"
-            if nested
-            else f"{dictionary['timestamp']} · Dictionary {index + 1}"
-        )
-        ttk.Label(
-            header,
-            text=title,
-            style="CardHeader.TLabel",
-        ).pack(side="left", fill="x", expand=True)
-        if editable and nested and group_card is not None:
-            move_handle = ttk.Label(
-                header,
-                text="Move",
-                style="CardHeader.TLabel",
-                cursor="fleur",
-            )
-            move_handle.pack(side="right")
-            move_handle.bind(
-                "<ButtonPress-1>",
-                lambda event, item=dictionary, frame=card, parent=group_card: self._start_dictionary_drag(
-                    event, item, frame, parent
-                ),
-            )
-            move_handle.bind("<B1-Motion>", self._update_card_drag)
-            move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
-
-        for path, value in flatten_dictionary_items(dictionary):
-            row = ttk.Frame(card, style="CardRow.TFrame")
-            row.pack(fill="x", pady=(6, 0))
-            ttk.Label(
-                row,
-                text=self._format_key_path(path),
-                style="CardKey.TLabel",
-                anchor="nw",
-                wraplength=150,
-            ).grid(row=0, column=0, sticky="new", padx=(2, 10))
-            value_label = ttk.Label(
-                row,
-                text=repr(value),
-                style="CardValue.TLabel",
-                anchor="nw",
-                justify="left",
-                wraplength=200,
-            )
-            value_label.grid(row=0, column=1, sticky="new", padx=(0, 2))
-            row.columnconfigure(0, weight=1, minsize=100)
-            row.columnconfigure(1, weight=2)
-            if editable:
-                value_label.bind(
-                    "<Double-1>",
-                    lambda event, item=dictionary, item_path=path, label=value_label: self._begin_edit(
-                        event, item, item_path, label
-                    ),
-                )
-        return card
-
-    def _draw_timeline_marker(
-        self,
-        marker: tk.Canvas,
-        group_card: ttk.Frame,
-        header: ttk.Frame,
-        timestamp: object,
-    ) -> None:
-        width = marker.winfo_width()
-        height = marker.winfo_height()
-        if width <= 1 or height <= 1:
-            return
-        x = width - 14
-        y = group_card.winfo_y() + header.winfo_height() / 2
-        colors = self.themes[self.current_theme]
-        marker.delete("all")
-        marker.create_line(x, 0, x, height, fill=colors["accent"], width=2)
-        marker.create_text(
-            x - 10,
-            y,
-            text=str(timestamp),
-            anchor="e",
-            width=max(40, x - 22),
-            fill=colors["foreground"],
-            font=("TkDefaultFont", 9),
-            justify="right",
-        )
-        marker.create_oval(
-            x - 6,
-            y - 6,
-            x + 6,
-            y + 6,
-            fill=colors["accent"],
-            outline=colors["background"],
-            width=2,
-        )
-
-    def _start_group_drag(
-        self,
-        event: tk.Event,
-        group: list[dict[object, object]],
-        card: ttk.Frame,
-    ) -> None:
-        self._start_drag(event, card, kind="group", group=group)
-
-    def _start_dictionary_drag(
-        self,
-        event: tk.Event,
-        dictionary: dict[object, object],
-        card: ttk.Frame,
-        group_card: ttk.Frame,
-    ) -> None:
-        self._start_drag(
-            event,
-            card,
-            kind="dictionary",
-            dictionary=dictionary,
-            group_card=group_card,
-        )
-
-    def _start_drag(
-        self,
-        event: tk.Event,
-        card: ttk.Frame,
-        *,
-        kind: str,
-        group: list[dict[object, object]] | None = None,
-        dictionary: dict[object, object] | None = None,
-        group_card: ttk.Frame | None = None,
-    ) -> None:
-        self._drag_kind = kind
-        self._dragged_group = group
-        self._dragged_record = dictionary
-        self._dragged_card = card
-        self._drag_target_group = group_card
-        self._drag_origin_y = event.y_root
-        self._drag_active = False
-
-    def _update_card_drag(self, event: tk.Event) -> None:
-        if self._dragged_card is None:
-            return
-        if not self._drag_active and abs(event.y_root - self._drag_origin_y) >= 5:
-            self._drag_active = True
-            self._create_drop_placeholder(
-                self._dragged_card.master, self._dragged_card.winfo_height()
-            )
-            self._position_drop_placeholder(self._dragged_card.master, self._dragged_card)
-            self._dragged_card.pack_forget()
-            colors = self.themes[self.current_theme]
-            self._drag_ghost = tk.Toplevel(self.root)
-            self._drag_ghost.overrideredirect(True)
-            self._drag_ghost.configure(bg=colors["accent"])
-            if self._drag_kind == "group" and self._dragged_group is not None:
-                preview = (
-                    f"Timestamp group · {self._dragged_group[0]['timestamp']} "
-                    f"· {len(self._dragged_group)} dictionaries"
-                )
-            elif self._dragged_record is not None:
-                preview = f"Dictionary · {self._dragged_record['timestamp']}"
-            else:
-                preview = "Dictionary"
-            tk.Label(
-                self._drag_ghost,
-                text=preview,
-                bg=colors["selection"],
-                fg=colors["foreground"],
-                padx=12,
-                pady=8,
-                borderwidth=2,
-                relief="solid",
-            ).pack(padx=2, pady=2)
-
-        if self._drag_active:
-            if self._drag_ghost is not None:
-                self._drag_ghost.geometry(f"+{event.x_root + 12}+{event.y_root + 12}")
-            if self._drag_kind == "group":
-                self._position_group_placeholder(event.y_root)
-            else:
-                self._position_dictionary_placeholder(event.x_root, event.y_root)
-
-    def _create_drop_placeholder(
-        self, parent: ttk.Frame, height: int
-    ) -> None:
-        self._drag_placeholder = ttk.Frame(
-            parent,
-            style="DropPlaceholder.TFrame",
-            height=height,
-        )
-        self._drag_placeholder.pack_propagate(False)
-        ttk.Label(
-            self._drag_placeholder,
-            text="Drop here",
-            style="DropPlaceholder.TLabel",
-            anchor="center",
-        ).pack(fill="both", expand=True)
-        self._drag_placeholder_parent = parent
-
-    def _position_drop_placeholder(
-        self, parent: ttk.Frame, before: ttk.Widget | None
-    ) -> None:
-        placeholder = self._drag_placeholder
-        if placeholder is None:
-            return
-        placeholder.pack_forget()
-        if before is None:
-            placeholder.pack(fill="x", padx=3, pady=5)
-        else:
-            placeholder.pack(fill="x", padx=3, pady=5, before=before)
-
-    def _position_group_placeholder(self, pointer_y: int) -> None:
-        if self._drag_placeholder_parent is not self.working_cards:
-            if self._drag_placeholder is not None:
-                self._drag_placeholder.destroy()
-            self._create_drop_placeholder(
-                self.working_cards,
-                self._dragged_card.winfo_height() if self._dragged_card else 40,
-            )
-        cards = [
-            row
-            for row, _group_card, _group, _group_index in self._rendered_groups
-            if row is not self._dragged_card
-        ]
-        target = next(
-            (
-                card
-                for card in cards
-                if pointer_y < card.winfo_rooty() + card.winfo_height() / 2
-            ),
-            None,
-        )
-        self._position_drop_placeholder(self.working_cards, target)
-
-    def _position_dictionary_placeholder(self, pointer_x: int, pointer_y: int) -> None:
-        target_group = next(
-            (
-                group_card
-                for row, group_card, _records, _group_index in self._rendered_groups
-                if row.winfo_rootx() <= pointer_x
-                <= row.winfo_rootx() + row.winfo_width()
-                and row.winfo_rooty() <= pointer_y
-                <= row.winfo_rooty() + row.winfo_height()
-            ),
-            None,
-        )
-        if target_group is None:
-            if self._drag_placeholder is not None:
-                self._drag_placeholder.destroy()
-            self._drag_placeholder = None
-            self._drag_placeholder_parent = None
-            self._drag_target_group = None
-            return
-
-        children = [
-            card
-            for card, _dictionary in self._rendered_group_children[target_group]
-            if card is not self._dragged_card
-        ]
-        target = next(
-            (
-                card
-                for card in children
-                if pointer_y < card.winfo_rooty() + card.winfo_height() / 2
-            ),
-            self._rendered_group_pagers.get(target_group),
-        )
-        if self._drag_placeholder_parent is not target_group:
-            if self._drag_placeholder is not None:
-                self._drag_placeholder.destroy()
-            self._create_drop_placeholder(
-                target_group,
-                self._dragged_card.winfo_height() if self._dragged_card else 40,
-            )
-        self._position_drop_placeholder(target_group, target)
-        self._drag_target_group = target_group
-
-    def _finish_card_drag(self, event: tk.Event) -> None:
-        changed = False
-        if self._drag_active and self._drag_placeholder is not None:
-            groups = self._working_groups
-            if self._drag_kind == "group" and self._dragged_group is not None:
-                target_index = (
-                    self._working_page * TIMELINE_GROUPS_PER_PAGE
-                    + self.working_cards.pack_slaves().index(self._drag_placeholder)
-                )
-                target_index = min(target_index, len(groups) - 1)
-                source_index = next(
-                    index
-                    for index, (_key, entries) in enumerate(groups)
-                    if len(entries) == len(self._dragged_group)
-                    and all(
-                        dictionary is dragged
-                        for (_entry_index, dictionary), dragged in zip(
-                            entries, self._dragged_group
-                        )
-                    )
-                )
-                if source_index != target_index:
-                    self._working = move_timestamp_group(
-                        self._working, source_index, target_index
-                    )
-                    changed = True
-            elif (
-                self._drag_kind == "dictionary"
-                and self._dragged_record is not None
-                and self._drag_target_group is not None
-            ):
-                target_group_index = next(
-                    group_index
-                    for _row, group_card, _records, group_index in self._rendered_groups
-                    if group_card is self._drag_target_group
-                )
-                target_dictionary_index = (
-                    self._drag_target_group.pack_slaves().index(self._drag_placeholder)
-                    - 1
-                    + self._rendered_group_child_offsets[self._drag_target_group]
-                )
-                source_group_index, source_dictionary_index = next(
-                    (group_index, dictionary_index)
-                    for group_index, (_key, entries) in enumerate(groups)
-                    for dictionary_index, (_record_index, dictionary) in enumerate(
-                        entries
-                    )
-                    if dictionary is self._dragged_record
-                )
-                self._working = move_dictionary_to_group(
-                    self._working,
-                    source_group_index,
-                    source_dictionary_index,
-                    target_group_index,
-                    target_dictionary_index,
-                )
-                changed = True
-
-        if self._drag_placeholder is not None:
-            self._drag_placeholder.destroy()
-        if self._drag_ghost is not None:
-            self._drag_ghost.destroy()
-        if changed or self._drag_active:
-            self._refresh_cards()
-        self._dragged_group = None
-        self._dragged_record = None
-        self._dragged_card = None
-        self._drag_placeholder = None
-        self._drag_placeholder_parent = None
-        self._drag_ghost = None
-        self._drag_kind = None
-        self._drag_target_group = None
-        self._drag_active = False
-
-    @staticmethod
-    def _format_key_path(path: tuple[object, ...]) -> str:
-        if all(
-            isinstance(key, str) and key and "." not in key
-            for key in path
-        ):
-            return ".".join(path)
-        return " / ".join(repr(key) for key in path)
-
-    def _begin_edit(
-        self,
-        _event: tk.Event,
-        dictionary: dict[object, object],
-        path: tuple[object, ...],
-        value_label: ttk.Label,
-    ) -> None:
-        parent_frame = value_label.master
-        editor = tk.Entry(
-            parent_frame,
-            bg=self.themes[self.current_theme]["panel"],
-            fg=self.themes[self.current_theme]["foreground"],
-            insertbackground=self.themes[self.current_theme]["accent"],
-            selectbackground=self.themes[self.current_theme]["selection"],
-            relief="solid",
+        style.configure(
+            "Treeview.Heading",
+            background="#e9edf3",
+            foreground="#1f2937",
+            font=self._ui_font_bold,
             borderwidth=1,
+            relief="flat",
         )
-        self._active_editor = editor
-        editor.insert(0, value_label.cget("text"))
-        editor.select_range(0, tk.END)
-        editor.place(
-            x=value_label.winfo_x(),
-            y=value_label.winfo_y(),
-            width=value_label.winfo_width(),
-            height=value_label.winfo_height(),
+        style.map(
+            "Treeview",
+            background=[("selected", "#dbeafe")],
+            foreground=[("selected", "#1e3a8a")],
         )
-        editor.bind(
-            "<Return>",
-            lambda _event: self._finish_edit(
-                editor, dictionary, path, commit=True
-            ),
-        )
-        editor.bind(
-            "<Escape>",
-            lambda _event: self._finish_edit(
-                editor, dictionary, path, commit=False
-            ),
-        )
-        editor.bind(
-            "<FocusOut>",
-            lambda _event: self._finish_edit(
-                editor, dictionary, path, commit=True
-            ),
-        )
-        editor.focus_set()
+        style.map("Treeview.Heading", background=[("active", "#dde3ec")])
+        style.configure("TPanedwindow", background=border)
+        style.configure("TProgressbar", troughcolor="#dde2ea", background=accent)
 
-    def _finish_edit(
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self.root)
+
+        file_menu = tk.Menu(menubar, tearoff=False)
+        file_menu.add_command(label="Open...", accelerator="Ctrl+O", command=self._prompt_open)
+        file_menu.add_command(label="Reload", accelerator="Ctrl+R", command=self.reload_current)
+        self._recent_menu = tk.Menu(file_menu, tearoff=False)
+        file_menu.add_cascade(label="Recent Files", menu=self._recent_menu)
+        file_menu.add_separator()
+        file_menu.add_command(label="Export Filtered as JSON...", command=self._export_filtered_json)
+        file_menu.add_command(label="Show Parse Warnings...", command=self._show_parse_warnings)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.root.destroy)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        edit_menu = tk.Menu(menubar, tearoff=False)
+        edit_menu.add_command(label="Copy Value", accelerator="Ctrl+C", command=self._copy_value)
+        edit_menu.add_command(label="Copy Key", command=self._copy_key)
+        edit_menu.add_command(label="Copy Path", command=self._copy_path)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Copy Formatted (Python)", command=lambda: self._copy_formatted("python"))
+        edit_menu.add_command(label="Copy Formatted (JSON)", command=lambda: self._copy_formatted("json"))
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Find...", accelerator="Ctrl+F", command=self._focus_search)
+        menubar.add_cascade(label="Edit", menu=edit_menu)
+
+        view_menu = tk.Menu(menubar, tearoff=False)
+        view_menu.add_command(label="Expand All (capped)", command=self._expand_all_capped)
+        view_menu.add_command(label="Collapse All", command=self._collapse_all)
+        view_menu.add_separator()
+        view_menu.add_checkbutton(label="Word Wrap Detail", variable=self._wrap_var, command=self._apply_wrap)
+        menubar.add_cascade(label="View", menu=view_menu)
+
+        self.root.config(menu=menubar)
+        self._refresh_recent_menu()
+
+    def _build_ui(self) -> None:
+        # Top toolbar
+        toolbar = ttk.Frame(self.root, padding=(8, 6))
+        toolbar.pack(fill=tk.X, side=tk.TOP)
+
+        ttk.Button(toolbar, text="Open", style="Toolbar.TButton", command=self._prompt_open).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        ttk.Button(toolbar, text="Reload", style="Toolbar.TButton", command=self.reload_current).pack(
+            side=tk.LEFT, padx=(0, 10)
+        )
+
+        ttk.Label(toolbar, text="Search:").pack(side=tk.LEFT)
+        self._search_entry = ttk.Entry(toolbar, textvariable=self._search_var, width=22)
+        self._search_entry.pack(side=tk.LEFT, padx=(4, 4))
+        self._search_entry.bind("<Return>", lambda _e: self._apply_filter_and_sort(reset_page=True))
+        self._search_entry.bind("<Escape>", lambda _e: self._clear_search())
+        self._search_var.trace_add("write", lambda *_: self._schedule_filter())
+
+        ttk.Label(toolbar, text="in").pack(side=tk.LEFT, padx=(2, 2))
+        self._key_filter_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self._key_filter_var,
+            values=(_ALL_KEYS,),
+            state="readonly",
+            width=18,
+        )
+        self._key_filter_combo.pack(side=tk.LEFT, padx=(2, 4))
+        self._key_filter_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._apply_filter_and_sort(reset_page=True)
+        )
+
+        ttk.Checkbutton(
+            toolbar,
+            text="Case",
+            variable=self._case_sensitive_var,
+            command=lambda: self._apply_filter_and_sort(reset_page=True),
+        ).pack(side=tk.LEFT, padx=(2, 4))
+
+        ttk.Button(toolbar, text="Clear", style="Toolbar.TButton", command=self._clear_search).pack(
+            side=tk.LEFT, padx=(0, 10)
+        )
+
+        ttk.Label(toolbar, textvariable=self._match_var, style="Muted.TLabel").pack(side=tk.LEFT)
+
+        # Sort controls on the right side of the toolbar
+        self._sort_dir_btn = ttk.Button(
+            toolbar, text="Asc ↑", width=7, style="Toolbar.TButton", command=self._toggle_sort_dir
+        )
+        self._sort_dir_btn.pack(side=tk.RIGHT, padx=(4, 0))
+
+        self._sort_combo = ttk.Combobox(
+            toolbar,
+            textvariable=self._sort_field_var,
+            values=(_ORIGINAL_ORDER,),
+            state="readonly",
+            width=19,
+        )
+        self._sort_combo.pack(side=tk.RIGHT, padx=(4, 0))
+        self._sort_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._apply_filter_and_sort(reset_page=True)
+        )
+        ttk.Label(toolbar, text="Sort:").pack(side=tk.RIGHT)
+
+        # Main split pane
+        self._paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        self._paned.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
+
+        # Left pane: Treeview + pagination bar
+        left_frame = ttk.Frame(self._paned)
+        self._paned.add(left_frame, weight=3)
+
+        tree_container = ttk.Frame(left_frame)
+        tree_container.pack(fill=tk.BOTH, expand=True)
+
+        self._tree = ttk.Treeview(
+            tree_container,
+            columns=("type", "value"),
+            show="tree headings",
+            selectmode="browse",
+        )
+        self._tree.heading("#0", text="Key / Index", anchor=tk.W)
+        self._tree.heading("type", text="Type", anchor=tk.W)
+        self._tree.heading("value", text="Value / Summary", anchor=tk.W)
+
+        self._tree.column("#0", width=210, minwidth=110, stretch=False)
+        self._tree.column("type", width=72, minwidth=56, stretch=False)
+        self._tree.column("value", width=360, minwidth=160, stretch=True)
+
+        y_scroll = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self._tree.yview)
+        x_scroll = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=self._tree.xview)
+        self._tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        tree_container.rowconfigure(0, weight=1)
+        tree_container.columnconfigure(0, weight=1)
+        self._tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+
+        # Type tags for gentle syntax coloring
+        self._tree.tag_configure("odd", background="#f9fafb")
+        self._tree.tag_configure("even", background="#ffffff")
+        self._tree.tag_configure("type_dict", foreground="#1f2937")
+        self._tree.tag_configure("type_list", foreground="#334155")
+        self._tree.tag_configure("type_str", foreground="#15803d")
+        self._tree.tag_configure("type_num", foreground="#1d4ed8")
+        self._tree.tag_configure("type_bool", foreground="#7e22ce")
+        self._tree.tag_configure("type_none", foreground="#6b7280")
+
+        self._tree.bind("<<TreeviewOpen>>", self._on_tree_open)
+        self._tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self._tree.bind("<Button-3>", self._on_right_click)
+        self._tree.bind("<Button-2>", self._on_right_click)
+
+        # Pagination bar under the tree (shown when multiple records exist)
+        self._pager_frame = ttk.Frame(left_frame, padding=(2, 5, 2, 2))
+        self._pager_frame.pack(fill=tk.X, side=tk.BOTTOM)
+
+        self._first_btn = ttk.Button(
+            self._pager_frame, text="«", width=3, command=lambda: self._go_to_page(0)
+        )
+        self._first_btn.pack(side=tk.LEFT, padx=(0, 2))
+        self._prev_btn = ttk.Button(
+            self._pager_frame, text="‹", width=3, command=lambda: self._go_to_page(self._page_index - 1)
+        )
+        self._prev_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(self._pager_frame, text="Page").pack(side=tk.LEFT)
+        self._page_entry = ttk.Entry(self._pager_frame, textvariable=self._page_entry_var, width=6, justify=tk.RIGHT)
+        self._page_entry.pack(side=tk.LEFT, padx=4)
+        self._page_entry.bind("<Return>", lambda _e: self._jump_to_entered_page())
+        ttk.Label(self._pager_frame, textvariable=self._page_total_var).pack(side=tk.LEFT, padx=(0, 6))
+
+        self._next_btn = ttk.Button(
+            self._pager_frame, text="›", width=3, command=lambda: self._go_to_page(self._page_index + 1)
+        )
+        self._next_btn.pack(side=tk.LEFT, padx=(0, 2))
+        self._last_btn = ttk.Button(
+            self._pager_frame,
+            text="»",
+            width=3,
+            command=lambda: self._go_to_page(self._total_pages() - 1),
+        )
+        self._last_btn.pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Label(self._pager_frame, text="Rows/page:").pack(side=tk.LEFT)
+        page_size_combo = ttk.Combobox(
+            self._pager_frame,
+            textvariable=self._page_size_var,
+            values=_PAGE_SIZES,
+            state="readonly",
+            width=6,
+        )
+        page_size_combo.pack(side=tk.LEFT, padx=(4, 8))
+        page_size_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_page_size_change())
+
+        ttk.Button(
+            self._pager_frame, text="Collapse All", style="Toolbar.TButton", command=self._collapse_all
+        ).pack(side=tk.RIGHT)
+        ttk.Button(
+            self._pager_frame, text="Expand All", style="Toolbar.TButton", command=self._expand_all_capped
+        ).pack(side=tk.RIGHT, padx=(0, 4))
+
+        # Right pane: Detail Inspector
+        right_frame = ttk.Frame(self._paned, style="Surface.TFrame")
+        self._paned.add(right_frame, weight=2)
+
+        header_frame = ttk.Frame(right_frame, style="Surface.TFrame", padding=(10, 8, 10, 6))
+        header_frame.pack(fill=tk.X)
+
+        path_row = ttk.Frame(header_frame, style="Surface.TFrame")
+        path_row.pack(fill=tk.X)
+        ttk.Label(path_row, textvariable=self._path_var, style="Path.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        ttk.Button(path_row, text="Copy Path", style="Toolbar.TButton", command=self._copy_path).pack(
+            side=tk.RIGHT
+        )
+
+        controls_row = ttk.Frame(header_frame, style="Surface.TFrame", padding=(0, 6, 0, 0))
+        controls_row.pack(fill=tk.X)
+        ttk.Label(controls_row, textvariable=self._meta_var, style="Meta.TLabel").pack(side=tk.LEFT)
+
+        for label, mode in (("Compact", "compact"), ("JSON", "json"), ("Python", "python")):
+            rb = ttk.Radiobutton(
+                controls_row,
+                text=label,
+                value=mode,
+                variable=self._detail_mode_var,
+                command=self._refresh_detail,
+            )
+            rb.pack(side=tk.RIGHT, padx=(6, 0))
+
+        ttk.Separator(right_frame, orient=tk.HORIZONTAL).pack(fill=tk.X)
+
+        text_frame = ttk.Frame(right_frame, style="Surface.TFrame")
+        text_frame.pack(fill=tk.BOTH, expand=True)
+
+        self._detail_text = tk.Text(
+            text_frame,
+            wrap=tk.WORD,
+            font=self._mono_font,
+            bg="#ffffff",
+            fg="#111827",
+            relief=tk.FLAT,
+            borderwidth=0,
+            padx=10,
+            pady=8,
+            undo=False,
+            state=tk.DISABLED,
+        )
+        dy_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self._detail_text.yview)
+        dx_scroll = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL, command=self._detail_text.xview)
+        self._detail_text.configure(yscrollcommand=dy_scroll.set, xscrollcommand=dx_scroll.set)
+
+        text_frame.rowconfigure(0, weight=1)
+        text_frame.columnconfigure(0, weight=1)
+        self._detail_text.grid(row=0, column=0, sticky="nsew")
+        dy_scroll.grid(row=0, column=1, sticky="ns")
+        dx_scroll.grid(row=1, column=0, sticky="ew")
+
+        # Context menu for tree items
+        self._context_menu = tk.Menu(self.root, tearoff=False)
+        self._context_menu.add_command(label="Copy Value", command=self._copy_value)
+        self._context_menu.add_command(label="Copy Key", command=self._copy_key)
+        self._context_menu.add_command(label="Copy Path", command=self._copy_path)
+        self._context_menu.add_separator()
+        self._context_menu.add_command(label="Copy as Python", command=lambda: self._copy_formatted("python"))
+        self._context_menu.add_command(label="Copy as JSON", command=lambda: self._copy_formatted("json"))
+        self._context_menu.add_separator()
+        self._context_menu.add_command(label="Expand Subtree", command=self._expand_selected_subtree)
+        self._context_menu.add_command(label="Collapse Subtree", command=self._collapse_selected_subtree)
+
+        # Status bar
+        status_bar = ttk.Frame(self.root, style="Status.TFrame", padding=(10, 4))
+        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+
+        ttk.Label(status_bar, textvariable=self._status_var, style="Status.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        self._progress = ttk.Progressbar(status_bar, mode="determinate", length=160, maximum=100)
+        self._progress.pack(side=tk.RIGHT, padx=(8, 0))
+        self._progress.pack_forget()
+
+        self._update_pager_controls()
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind("<Control-o>", lambda _e: self._prompt_open())
+        self.root.bind("<Control-O>", lambda _e: self._prompt_open())
+        self.root.bind("<Control-r>", lambda _e: self.reload_current())
+        self.root.bind("<F5>", lambda _e: self.reload_current())
+        self.root.bind("<Control-f>", lambda _e: self._focus_search())
+        self.root.bind("<Control-F>", lambda _e: self._focus_search())
+        self._tree.bind("<Control-c>", lambda _e: self._copy_value())
+        self._tree.bind("<Control-C>", lambda _e: self._copy_value())
+
+    # ------------------------------------------------------------------
+    # Data Loading (Async for files)
+    # ------------------------------------------------------------------
+    def _prompt_open(self) -> None:
+        initial_dir = os.path.dirname(self._source_path) if self._source_path else os.getcwd()
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title="Open dictionary file",
+            initialdir=initial_dir,
+            filetypes=[
+                ("Data files", "*.txt *.json *.jsonl *.ndjson *.py *.dict *.log"),
+                ("All files", "*.*"),
+            ],
+        )
+        if path:
+            self.open_file(path)
+
+    def open_file(self, path: str) -> None:
+        if not os.path.isfile(path):
+            messagebox.showerror("File not found", f"Could not find file:\n{path}", parent=self.root)
+            return
+
+        abs_path = os.path.abspath(path)
+        self._cancel_load = True
+        self._load_token += 1
+        token = self._load_token
+        self._cancel_load = False
+        self._loading = True
+
+        self._status_var.set(f"Loading {os.path.basename(abs_path)}...")
+        self._progress.configure(value=0, mode="determinate")
+        self._progress.pack(side=tk.RIGHT, padx=(8, 0))
+
+        def worker() -> None:
+            t0 = time.perf_counter()
+
+            def on_progress(done: int, total: int) -> None:
+                if total > 0:
+                    pct = min(99.0, (done / total) * 100.0)
+                    self._load_queue.put(("progress", (token, pct)))
+
+            try:
+                result = load_file(
+                    abs_path,
+                    progress_cb=on_progress,
+                    cancel_check=lambda: self._load_token != token,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self._load_queue.put(("done", (token, result, elapsed_ms)))
+            except Exception as exc:
+                self._load_queue.put(("error", (token, abs_path, exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def reload_current(self) -> None:
+        if self._source_path:
+            self.open_file(self._source_path)
+
+    def load_data(self, data: Any, source_name: str = "<memory>") -> None:
+        """Load an in-memory dictionary or list of dictionaries into the viewer."""
+        if isinstance(data, list):
+            result = LoadResult(
+                records=data,
+                source_name=source_name,
+                is_single_document=False,
+                format_detected="python-list",
+            )
+        else:
+            result = LoadResult(
+                records=[data],
+                source_name=source_name,
+                is_single_document=True,
+                format_detected="python-object",
+            )
+        self._apply_load_result(result, elapsed_ms=0.0)
+
+    def _poll_load_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self._load_queue.get_nowait()
+                if kind == "progress":
+                    token, pct = payload
+                    if token == self._load_token:
+                        self._progress.configure(value=pct)
+                elif kind == "done":
+                    token, result, elapsed_ms = payload
+                    if token == self._load_token:
+                        self._loading = False
+                        self._progress.pack_forget()
+                        self._apply_load_result(result, elapsed_ms)
+                elif kind == "error":
+                    token, path, exc = payload
+                    if token == self._load_token:
+                        self._loading = False
+                        self._progress.pack_forget()
+                        self._status_var.set(f"Failed to load {os.path.basename(path)}")
+                        messagebox.showerror(
+                            "Load error",
+                            f"Failed to load {path}:\n\n{exc}",
+                            parent=self.root,
+                        )
+        except queue.Empty:
+            pass
+        self.root.after(40, self._poll_load_queue)
+
+    def _apply_load_result(self, result: LoadResult, elapsed_ms: float) -> None:
+        self._records = result.records
+        self._is_single_document = result.is_single_document
+        self._source_name = result.source_name
+        self._source_path = result.source_path
+        self._format_detected = result.format_detected
+        self._parse_errors = result.errors
+        self._last_parse_ms = elapsed_ms
+
+        if result.source_path:
+            self._add_recent_file(result.source_path)
+
+        # Populate discovered dot-paths for filter & sort dropdowns
+        if self._is_single_document and self._records:
+            root_obj = self._records[0]
+            paths = discover_paths([root_obj]) if isinstance(root_obj, dict) else []
+        else:
+            paths = discover_paths(self._records)
+        self._discovered_paths = paths
+
+        self._key_filter_combo.configure(values=[_ALL_KEYS] + paths)
+        if self._key_filter_var.get() not in ([_ALL_KEYS] + paths):
+            self._key_filter_var.set(_ALL_KEYS)
+
+        self._sort_combo.configure(values=[_ORIGINAL_ORDER] + paths)
+        if self._sort_field_var.get() not in ([_ORIGINAL_ORDER] + paths):
+            self._sort_field_var.set(_ORIGINAL_ORDER)
+
+        self.root.title(f"{self.base_title} — {result.source_name}")
+        self._apply_filter_and_sort(reset_page=True)
+
+    # ------------------------------------------------------------------
+    # Filtering, Sorting & Pagination
+    # ------------------------------------------------------------------
+    def _schedule_filter(self) -> None:
+        if self._filter_after_id is not None:
+            self.root.after_cancel(self._filter_after_id)
+        self._filter_after_id = self.root.after(
+            220, lambda: self._apply_filter_and_sort(reset_page=True)
+        )
+
+    def _clear_search(self) -> None:
+        if self._filter_after_id is not None:
+            self.root.after_cancel(self._filter_after_id)
+            self._filter_after_id = None
+        self._search_var.set("")
+        self._key_filter_var.set(_ALL_KEYS)
+        self._apply_filter_and_sort(reset_page=True)
+
+    def _toggle_sort_dir(self) -> None:
+        self._sort_desc = not self._sort_desc
+        self._sort_dir_btn.configure(text="Desc ↓" if self._sort_desc else "Asc ↑")
+        if self._sort_field_var.get() != _ORIGINAL_ORDER:
+            self._apply_filter_and_sort(reset_page=True)
+
+    def _apply_filter_and_sort(self, reset_page: bool = False) -> None:
+        if self._filter_after_id is not None:
+            self.root.after_cancel(self._filter_after_id)
+            self._filter_after_id = None
+
+        query = self._search_var.get().strip()
+        key_filter = self._key_filter_var.get()
+        if key_filter == _ALL_KEYS:
+            key_filter = ""
+        case_sensitive = self._case_sensitive_var.get()
+        sort_field = self._sort_field_var.get()
+
+        if self._is_single_document:
+            self._filtered_indices = [0] if self._records else []
+            self._page_index = 0
+            self._render_single_document(query, case_sensitive)
+            self._update_status(query)
+            self._update_pager_controls()
+            return
+
+        if not query:
+            indices = list(range(len(self._records)))
+        else:
+            indices = [
+                i
+                for i, rec in enumerate(self._records)
+                if matches_query(rec, query, key_path=key_filter, case_sensitive=case_sensitive)
+            ]
+
+        if sort_field and sort_field != _ORIGINAL_ORDER:
+            key_fn = make_sort_key(sort_field)
+            indices.sort(key=lambda idx: key_fn(self._records[idx]), reverse=self._sort_desc)
+        elif self._sort_desc:
+            indices.reverse()
+
+        self._filtered_indices = indices
+        if reset_page:
+            self._page_index = 0
+        else:
+            self._page_index = max(0, min(self._page_index, self._total_pages() - 1))
+
+        self._render_page()
+        self._update_status(query)
+        self._update_pager_controls()
+
+    def _page_size(self) -> int:
+        try:
+            return max(1, int(self._page_size_var.get()))
+        except ValueError:
+            return 500
+
+    def _total_pages(self) -> int:
+        if self._is_single_document or not self._filtered_indices:
+            return 1
+        return max(1, math.ceil(len(self._filtered_indices) / self._page_size()))
+
+    def _go_to_page(self, page_index: int) -> None:
+        if self._is_single_document:
+            return
+        total = self._total_pages()
+        target = max(0, min(page_index, total - 1))
+        if target != self._page_index:
+            self._page_index = target
+            self._render_page()
+            self._update_pager_controls()
+            self._update_status(self._search_var.get().strip())
+
+    def _jump_to_entered_page(self) -> None:
+        try:
+            page_num = int(self._page_entry_var.get().strip())
+        except ValueError:
+            self._page_entry_var.set(str(self._page_index + 1))
+            return
+        self._go_to_page(page_num - 1)
+
+    def _on_page_size_change(self) -> None:
+        self._page_index = 0
+        if not self._is_single_document:
+            self._render_page()
+            self._update_pager_controls()
+            self._update_status(self._search_var.get().strip())
+
+    def _update_pager_controls(self) -> None:
+        total = self._total_pages()
+        cur = self._page_index + 1
+        self._page_entry_var.set(str(cur))
+        self._page_total_var.set(f"/ {total:,}")
+
+        multi = not self._is_single_document and total > 1
+        self._first_btn.configure(state=tk.NORMAL if (multi and cur > 1) else tk.DISABLED)
+        self._prev_btn.configure(state=tk.NORMAL if (multi and cur > 1) else tk.DISABLED)
+        self._next_btn.configure(state=tk.NORMAL if (multi and cur < total) else tk.DISABLED)
+        self._last_btn.configure(state=tk.NORMAL if (multi and cur < total) else tk.DISABLED)
+        self._page_entry.configure(state=tk.NORMAL if multi else tk.DISABLED)
+
+    # ------------------------------------------------------------------
+    # Treeview Rendering (Lazy Expansion)
+    # ------------------------------------------------------------------
+    def _clear_tree(self) -> None:
+        self._tree.delete(*self._tree.get_children())
+        self._nodes.clear()
+        self._selected_meta = None
+        self._clear_detail()
+
+    def _tag_for_value(self, value: Any, row_idx: int) -> Tuple[str, str]:
+        stripe = "even" if row_idx % 2 == 0 else "odd"
+        if value is None:
+            return (stripe, "type_none")
+        if isinstance(value, bool):
+            return (stripe, "type_bool")
+        if isinstance(value, (int, float)):
+            return (stripe, "type_num")
+        if isinstance(value, str):
+            return (stripe, "type_str")
+        if isinstance(value, dict):
+            return (stripe, "type_dict")
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return (stripe, "type_list")
+        return (stripe, "type_dict")
+
+    def _insert_node(
         self,
-        editor: tk.Entry,
-        dictionary: dict[object, object],
-        path: tuple[object, ...],
-        *,
-        commit: bool,
+        parent_id: str,
+        key_label: str,
+        path: str,
+        value: Any,
+        row_idx: int,
+        is_record_root: bool = False,
     ) -> str:
-        if self._active_editor is not editor:
-            return "break"
-        self._active_editor = None
-        edited_value = parse_edited_value(editor.get())
-        if commit:
-            if path == ("timestamp",):
-                try:
-                    timestamp_sort_key(edited_value)
-                except ValueError as error:
-                    messagebox.showerror(
-                        "Invalid timestamp", str(error), parent=self.root
-                    )
-                    editor.destroy()
-                    return "break"
-            parent = dictionary
-            for key in path[:-1]:
-                parent = parent[key]
-            parent[path[-1]] = edited_value
-        editor.destroy()
-        if commit:
-            self._refresh_cards()
-        return "break"
+        tname = type_name(value)
+        summary = summarize_value(value)
+        tags = self._tag_for_value(value, row_idx)
+        item_id = self._tree.insert(
+            parent_id,
+            tk.END,
+            text=key_label,
+            values=(tname, summary),
+            tags=tags,
+            open=False,
+        )
+        expandable = is_expandable(value)
+        self._nodes[item_id] = _NodeMeta(
+            key_label=key_label,
+            path=path,
+            value=value,
+            loaded=not expandable,
+            is_record_root=is_record_root,
+        )
+        if expandable:
+            self._tree.insert(item_id, tk.END, text="Loading...", tags=(_PLACEHOLDER_TAG,))
+        return item_id
+
+    def _render_single_document(self, query: str = "", case_sensitive: bool = False) -> None:
+        self._clear_tree()
+        if not self._records:
+            return
+        doc = self._records[0]
+        matched = 0
+        if is_expandable(doc):
+            for idx, (label, val) in enumerate(iter_children(doc)):
+                if query:
+                    needle = query if case_sensitive else query.lower()
+                    lbl_cmp = label if case_sensitive else label.lower()
+                    if needle not in lbl_cmp and not matches_query(val, query, case_sensitive=case_sensitive):
+                        continue
+                self._insert_node("", label, format_path_segment("", label), val, idx, is_record_root=True)
+                matched += 1
+        else:
+            self._insert_node("", "root", "root", doc, 0, is_record_root=True)
+            matched = 1
+
+        self._match_var.set(f"{matched:,} top-level item(s)" if query else "")
+        children = self._tree.get_children()
+        if children:
+            self._tree.selection_set(children[0])
+            self._tree.focus(children[0])
+
+    def _render_page(self) -> None:
+        self._clear_tree()
+        total_filtered = len(self._filtered_indices)
+        if total_filtered == 0:
+            return
+
+        page_size = self._page_size()
+        start = self._page_index * page_size
+        end = min(start + page_size, total_filtered)
+        page_slice = self._filtered_indices[start:end]
+
+        for row_idx, orig_idx in enumerate(page_slice):
+            rec = self._records[orig_idx]
+            label = f"[{orig_idx}]"
+            self._insert_node("", label, label, rec, row_idx, is_record_root=True)
+
+        children = self._tree.get_children()
+        if children:
+            self._tree.selection_set(children[0])
+            self._tree.focus(children[0])
+
+    def _ensure_children_loaded(self, item_id: str) -> None:
+        meta = self._nodes.get(item_id)
+        if not meta or meta.loaded:
+            return
+        for child_id in self._tree.get_children(item_id):
+            if _PLACEHOLDER_TAG in self._tree.item(child_id, "tags"):
+                self._tree.delete(child_id)
+        for row_idx, (label, val) in enumerate(iter_children(meta.value)):
+            child_path = format_path_segment(meta.path, label)
+            self._insert_node(item_id, label, child_path, val, row_idx)
+        meta.loaded = True
+
+    def _on_tree_open(self, _event: tk.Event) -> None:
+        item_id = self._tree.focus()
+        if item_id:
+            self._ensure_children_loaded(item_id)
+
+    def _on_tree_select(self, _event: tk.Event) -> None:
+        selection = self._tree.selection()
+        if not selection:
+            self._selected_meta = None
+            self._clear_detail()
+            return
+        meta = self._nodes.get(selection[0])
+        if not meta:
+            return
+        self._selected_meta = meta
+        self._refresh_detail()
+
+    def _expand_all_capped(self) -> None:
+        count = 0
+        stack = list(reversed(self._tree.get_children("")))
+        truncated = False
+        while stack:
+            if count >= _MAX_EXPAND_NODES:
+                truncated = True
+                break
+            item_id = stack.pop()
+            meta = self._nodes.get(item_id)
+            if not meta or not is_expandable(meta.value):
+                continue
+            self._ensure_children_loaded(item_id)
+            self._tree.item(item_id, open=True)
+            count += 1
+            for child in reversed(self._tree.get_children(item_id)):
+                stack.append(child)
+        if truncated:
+            self._status_var.set(
+                f"Expanded first {_MAX_EXPAND_NODES:,} nodes (capped to keep UI responsive)."
+            )
+
+    def _collapse_all(self) -> None:
+        def _close(parent: str) -> None:
+            for item_id in self._tree.get_children(parent):
+                if self._tree.item(item_id, "open"):
+                    self._tree.item(item_id, open=False)
+                _close(item_id)
+
+        _close("")
+
+    def _expand_selected_subtree(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            return
+        count = 0
+        stack = [sel[0]]
+        while stack and count < _MAX_EXPAND_NODES:
+            item_id = stack.pop()
+            meta = self._nodes.get(item_id)
+            if not meta or not is_expandable(meta.value):
+                continue
+            self._ensure_children_loaded(item_id)
+            self._tree.item(item_id, open=True)
+            count += 1
+            for child in reversed(self._tree.get_children(item_id)):
+                stack.append(child)
+
+    def _collapse_selected_subtree(self) -> None:
+        sel = self._tree.selection()
+        if not sel:
+            return
+
+        def _close(item_id: str) -> None:
+            self._tree.item(item_id, open=False)
+            for child in self._tree.get_children(item_id):
+                _close(child)
+
+        _close(sel[0])
+
+    # ------------------------------------------------------------------
+    # Detail Inspector
+    # ------------------------------------------------------------------
+    def _clear_detail(self) -> None:
+        self._path_var.set("")
+        self._meta_var.set("No selection")
+        self._detail_text.configure(state=tk.NORMAL)
+        self._detail_text.delete("1.0", tk.END)
+        self._detail_text.configure(state=tk.DISABLED)
+
+    def _refresh_detail(self) -> None:
+        meta = self._selected_meta
+        if not meta:
+            self._clear_detail()
+            return
+        val = meta.value
+        tname = type_name(val)
+        if isinstance(val, (dict, list, tuple, set, frozenset, str)):
+            meta_text = f"Type: {tname}   |   Length: {len(val):,}"
+        else:
+            meta_text = f"Type: {tname}"
+        self._path_var.set(meta.path)
+        self._meta_var.set(meta_text)
+
+        formatted = format_value(val, mode=self._detail_mode_var.get())
+        self._detail_text.configure(state=tk.NORMAL)
+        self._detail_text.delete("1.0", tk.END)
+        self._detail_text.insert("1.0", formatted)
+        self._detail_text.configure(state=tk.DISABLED)
+
+    def _apply_wrap(self) -> None:
+        self._detail_text.configure(wrap=tk.WORD if self._wrap_var.get() else tk.NONE)
+
+    # ------------------------------------------------------------------
+    # Status, Clipboard, Context Menu & Export
+    # ------------------------------------------------------------------
+    def _update_status(self, query: str) -> None:
+        total = len(self._records)
+        filtered = len(self._filtered_indices)
+        parts = []
+        if self._source_name:
+            parts.append(self._source_name)
+        if self._format_detected:
+            parts.append(f"[{self._format_detected}]")
+        if self._is_single_document:
+            parts.append("1 document")
+        else:
+            if query:
+                parts.append(f"{filtered:,} / {total:,} records match")
+                self._match_var.set(f"{filtered:,} match(es)")
+            else:
+                parts.append(f"{total:,} record(s)")
+                self._match_var.set("")
+            if total > 0 and filtered > 0:
+                ps = self._page_size()
+                start = self._page_index * ps + 1
+                end = min(start + ps - 1, filtered)
+                parts.append(f"showing {start:,}-{end:,}")
+        if self._last_parse_ms is not None and self._source_path:
+            parts.append(f"loaded in {self._last_parse_ms / 1000:.2f}s")
+        if self._parse_errors:
+            parts.append(f"{len(self._parse_errors):,} parse warning(s)")
+        self._status_var.set("  |  ".join(parts) if parts else "Ready")
+
+    def _on_right_click(self, event: tk.Event) -> None:
+        row_id = self._tree.identify_row(event.y)
+        if row_id:
+            self._tree.selection_set(row_id)
+            self._tree.focus(row_id)
+            self._context_menu.tk_popup(event.x_root, event.y_root)
+
+    def _copy_to_clipboard(self, text: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+
+    def _copy_key(self) -> None:
+        if self._selected_meta:
+            self._copy_to_clipboard(self._selected_meta.key_label)
+
+    def _copy_path(self) -> None:
+        if self._selected_meta:
+            self._copy_to_clipboard(self._selected_meta.path)
+
+    def _copy_value(self) -> None:
+        if self._selected_meta:
+            val = self._selected_meta.value
+            self._copy_to_clipboard(val if isinstance(val, str) else repr(val))
+
+    def _copy_formatted(self, mode: str) -> None:
+        if self._selected_meta:
+            self._copy_to_clipboard(format_value(self._selected_meta.value, mode=mode))
+
+    def _focus_search(self) -> None:
+        self._search_entry.focus_set()
+        self._search_entry.selection_range(0, tk.END)
+
+    def _export_filtered_json(self) -> None:
+        if not self._records:
+            messagebox.showinfo("Nothing to export", "Load data before exporting.", parent=self.root)
+            return
+        save_path = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Export filtered records as JSON",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json"), ("JSON Lines", "*.jsonl"), ("All files", "*.*")],
+        )
+        if not save_path:
+            return
+        try:
+            if self._is_single_document:
+                payload = self._records[0]
+                with open(save_path, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, ensure_ascii=False, default=str)
+            elif save_path.lower().endswith(".jsonl"):
+                with open(save_path, "w", encoding="utf-8") as fh:
+                    for idx in self._filtered_indices:
+                        fh.write(json.dumps(self._records[idx], ensure_ascii=False, default=str) + "\n")
+            else:
+                items = [self._records[idx] for idx in self._filtered_indices]
+                with open(save_path, "w", encoding="utf-8") as fh:
+                    json.dump(items, fh, indent=2, ensure_ascii=False, default=str)
+            self._status_var.set(f"Exported to {os.path.basename(save_path)}")
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc), parent=self.root)
+
+    def _show_parse_warnings(self) -> None:
+        if not self._parse_errors:
+            messagebox.showinfo("Parse Warnings", "No parse warnings for the current file.", parent=self.root)
+            return
+        win = tk.Toplevel(self.root)
+        win.title(f"Parse Warnings ({len(self._parse_errors)})")
+        win.geometry("680x360")
+        txt = tk.Text(win, wrap=tk.NONE, font=self._mono_font)
+        ys = ttk.Scrollbar(win, orient=tk.VERTICAL, command=txt.yview)
+        xs = ttk.Scrollbar(win, orient=tk.HORIZONTAL, command=txt.xview)
+        txt.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        win.rowconfigure(0, weight=1)
+        win.columnconfigure(0, weight=1)
+        txt.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        for err in self._parse_errors[:500]:
+            txt.insert(tk.END, f"Line {err.line_number}: {err.message}\n  {err.snippet}\n\n")
+        if len(self._parse_errors) > 500:
+            txt.insert(tk.END, f"... and {len(self._parse_errors) - 500} more.\n")
+        txt.configure(state=tk.DISABLED)
+
+    def _add_recent_file(self, path: str) -> None:
+        if path in self._recent_files:
+            self._recent_files.remove(path)
+        self._recent_files.insert(0, path)
+        del self._recent_files[_MAX_RECENT:]
+        self._refresh_recent_menu()
+
+    def _refresh_recent_menu(self) -> None:
+        self._recent_menu.delete(0, tk.END)
+        if not self._recent_files:
+            self._recent_menu.add_command(label="(empty)", state=tk.DISABLED)
+            return
+        for path in self._recent_files:
+            self._recent_menu.add_command(
+                label=path,
+                command=lambda p=path: self.open_file(p),
+            )
 
 
-def main() -> None:
+def _enable_dpi_awareness() -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+
+def view_dict(data: Any, title: str = "Dict Viewer") -> None:
+    """Convenience helper to display an in-memory dictionary or list of dicts."""
+    _enable_dpi_awareness()
     root = tk.Tk()
-    DictionaryViewer(root)
+    DictViewerApp(root, initial_data=data, title=title)
     root.mainloop()
 
 
+def main(argv: Optional[List[str]] = None) -> int:
+    _enable_dpi_awareness()
+    args = sys.argv[1:] if argv is None else argv
+    initial_path = args[0] if args else None
+    root = tk.Tk()
+    DictViewerApp(root, initial_path=initial_path)
+    root.mainloop()
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
