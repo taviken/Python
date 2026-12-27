@@ -7,6 +7,7 @@ import json
 import os
 import pprint
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 
@@ -597,3 +598,239 @@ def save_file(
             fmt = "python-lines"
 
     return fmt
+
+
+def flatten_dict(
+    obj: Any,
+    prefix: str = "",
+    sep: str = ".",
+    exclude_keys: Tuple[str, ...] = (),
+) -> List[Tuple[str, Any]]:
+    """Flatten a nested dict/list structure into ordered (path, value) pairs.
+
+    Dict keys are joined with `sep` (e.g. 'event.payload.foo'). Non-empty lists/tuples
+    use bracket indices (e.g. 'items[0].name'). Empty containers are preserved as leaves.
+    Top-level keys listed in `exclude_keys` are omitted from the output.
+    """
+    excluded = set(exclude_keys)
+    items: List[Tuple[str, Any]] = []
+
+    def _walk(cur: Any, path: str, is_root: bool) -> None:
+        if isinstance(cur, dict):
+            if not cur:
+                if path:
+                    items.append((path, cur))
+                return
+            for k, v in cur.items():
+                key_str = str(k)
+                if is_root and key_str in excluded:
+                    continue
+                next_path = f"{path}{sep}{key_str}" if path else key_str
+                _walk(v, next_path, False)
+        elif isinstance(cur, list):
+            if not cur:
+                items.append((path, cur))
+                return
+            for idx, v in enumerate(cur):
+                next_path = f"{path}[{idx}]"
+                _walk(v, next_path, False)
+        else:
+            items.append((path, cur))
+
+    _walk(obj, prefix, True)
+    return items
+
+
+def _split_flat_path(path: str, sep: str = ".") -> List[Any]:
+    """Parse a flattened path like 'event.items[0].name' into dict keys / list indices."""
+    tokens: List[Any] = []
+    buf = ""
+    i = 0
+    n = len(path)
+    while i < n:
+        ch = path[i]
+        if ch == sep:
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            i += 1
+        elif ch == "[":
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            end = path.find("]", i + 1)
+            if end == -1:
+                raise ValueError(f"Unclosed '[' in path '{path}'.")
+            idx_str = path[i + 1 : end]
+            try:
+                tokens.append(int(idx_str))
+            except ValueError as exc:
+                raise ValueError(f"Invalid list index '[{idx_str}]' in path '{path}'.") from exc
+            i = end + 1
+        else:
+            buf += ch
+            i += 1
+    if buf:
+        tokens.append(buf)
+    return tokens
+
+
+def set_by_path(obj: Any, path: str, value: Any, sep: str = ".") -> None:
+    """Set a value inside a nested dict/list using a flattened path, creating dicts as needed."""
+    tokens = _split_flat_path(path, sep=sep)
+    if not tokens:
+        raise ValueError("Path cannot be empty.")
+
+    cur = obj
+    for i, tok in enumerate(tokens[:-1]):
+        next_tok = tokens[i + 1]
+        if isinstance(tok, int):
+            if not isinstance(cur, list):
+                raise TypeError(f"Expected list before index [{tok}] in '{path}'.")
+            cur = cur[tok]
+        else:
+            if not isinstance(cur, dict):
+                raise TypeError(f"Expected dict before key '{tok}' in '{path}'.")
+            if tok not in cur:
+                # Match non-string key if present
+                matched = next((k for k in cur if str(k) == tok), _MISSING)
+                if matched is not _MISSING:
+                    cur = cur[matched]
+                    continue
+                if isinstance(next_tok, int):
+                    raise KeyError(f"Cannot auto-create list at '{tok}' in '{path}'.")
+                cur[tok] = {}
+            cur = cur[tok]
+
+    last = tokens[-1]
+    if isinstance(last, int):
+        if not isinstance(cur, list):
+            raise TypeError(f"Expected list for index [{last}] in '{path}'.")
+        cur[last] = value
+    else:
+        if not isinstance(cur, dict):
+            raise TypeError(f"Expected dict for key '{last}' in '{path}'.")
+        matched = last if last in cur else next((k for k in cur if str(k) == last), last)
+        cur[matched] = value
+
+
+def delete_by_path(obj: Any, path: str, sep: str = ".") -> None:
+    """Delete a nested key or list element addressed by a flattened path."""
+    tokens = _split_flat_path(path, sep=sep)
+    if not tokens:
+        raise ValueError("Path cannot be empty.")
+
+    cur = obj
+    for tok in tokens[:-1]:
+        if isinstance(tok, int):
+            if not isinstance(cur, list):
+                raise TypeError(f"Expected list before index [{tok}] in '{path}'.")
+            cur = cur[tok]
+        else:
+            if not isinstance(cur, dict):
+                raise TypeError(f"Expected dict before key '{tok}' in '{path}'.")
+            matched = tok if tok in cur else next((k for k in cur if str(k) == tok), _MISSING)
+            if matched is _MISSING:
+                raise KeyError(f"Path '{path}' not found.")
+            cur = cur[matched]
+
+    last = tokens[-1]
+    if isinstance(last, int):
+        if not isinstance(cur, list):
+            raise TypeError(f"Expected list for index [{last}] in '{path}'.")
+        del cur[last]
+    else:
+        if not isinstance(cur, dict):
+            raise TypeError(f"Expected dict for key '{last}' in '{path}'.")
+        matched = last if last in cur else next((k for k in cur if str(k) == last), _MISSING)
+        if matched is _MISSING:
+            raise KeyError(f"Path '{path}' not found.")
+        del cur[matched]
+
+
+def parse_timestamp(value: Any) -> Optional[datetime]:
+    """Parse common timestamp representations into a datetime, or None if invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            return datetime.fromisoformat(s)
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def timestamp_sort_key(record: Any) -> Tuple[int, float, str]:
+    """Sort key ordering records chronologically by their 'timestamp' key."""
+    if isinstance(record, dict) and "timestamp" in record:
+        raw = record["timestamp"]
+        dt = parse_timestamp(raw)
+        if dt is not None:
+            # Normalize aware datetimes to UTC epoch for safe comparison
+            try:
+                ts_val = dt.timestamp()
+            except (OSError, OverflowError, ValueError):
+                ts_val = 0.0
+            return (0, ts_val, str(raw))
+        return (1, 0.0, str(raw))
+    return (2, 0.0, "")
+
+
+def format_timestamp_label(record: Any) -> str:
+    """Return a concise timestamp string for a timeline card header."""
+    if isinstance(record, dict) and "timestamp" in record:
+        raw = record["timestamp"]
+        return str(raw)
+    return "(no timestamp)"
+
+
+def canonical_timestamp_key(record: Any) -> Tuple[str, str, Any]:
+    """Return (group_key, display_label, raw_timestamp_value) for grouping records."""
+    if isinstance(record, dict) and "timestamp" in record:
+        raw = record["timestamp"]
+        label = str(raw)
+        dt = parse_timestamp(raw)
+        if dt is not None:
+            return (dt.isoformat(), label, raw)
+        return (label, label, raw)
+    return ("__no_timestamp__", "(no timestamp)", None)
+
+
+def group_records_by_timestamp(
+    records: List[Any],
+    indices: Optional[Iterable[int]] = None,
+) -> List[Tuple[str, str, Any, List[int]]]:
+    """Group record indices that share the same timestamp, preserving first-seen order.
+
+    Returns a list of (group_key, display_label, sample_raw_timestamp, [orig_idx, ...]).
+    """
+    idx_iter = range(len(records)) if indices is None else indices
+    buckets: dict[str, Tuple[str, Any, List[int]]] = {}
+    order: List[str] = []
+    for orig_idx in idx_iter:
+        rec = records[orig_idx]
+        gkey, label, raw_ts = canonical_timestamp_key(rec)
+        if gkey not in buckets:
+            buckets[gkey] = (label, raw_ts, [])
+            order.append(gkey)
+        buckets[gkey][2].append(orig_idx)
+    return [(k, buckets[k][0], buckets[k][1], buckets[k][2]) for k in order]

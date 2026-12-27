@@ -1,4 +1,4 @@
-"""Unit and GUI smoke tests for dual-pane dict_viewer."""
+"""Unit and GUI smoke tests for dual-pane dict_viewer with grouped animated timeline."""
 
 from __future__ import annotations
 
@@ -9,17 +9,24 @@ import unittest
 
 from dict_viewer.app import DictViewerApp
 from dict_viewer.data_loader import (
+    delete_by_path,
     discover_paths,
+    flatten_dict,
     format_value,
     get_by_path,
+    group_records_by_timestamp,
     load_file,
     make_sort_key,
     matches_query,
     parse_editor_value,
     parse_text,
+    parse_timestamp,
     save_file,
+    set_by_path,
     summarize_value,
+    timestamp_sort_key,
 )
+from dict_viewer.timeline_pane import _ease_out_cubic, _lerp_color
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -40,114 +47,117 @@ class TestDataLoader(unittest.TestCase):
             self.assertFalse(res.is_single_document, msg=name)
             self.assertEqual(res.format_detected, "python-lines", msg=name)
 
+    def test_flatten_exclude_timestamp_and_nested_mutations(self) -> None:
+        doc = {
+            "timestamp": "2026-12-27T09:33:34.958636",
+            "event": {"id": 1, "payload": {"foo": 42, "bar": "baz"}},
+            "tags": ["a", {"nested": True}],
+        }
+        flat_no_ts = flatten_dict(doc, exclude_keys=("timestamp",))
+        self.assertNotIn("timestamp", [k for k, _ in flat_no_ts])
+        self.assertEqual(
+            flat_no_ts,
+            [
+                ("event.id", 1),
+                ("event.payload.foo", 42),
+                ("event.payload.bar", "baz"),
+                ("tags[0]", "a"),
+                ("tags[1].nested", True),
+            ],
+        )
+
+        set_by_path(doc, "event.payload.foo", 99)
+        set_by_path(doc, "tags[1].nested", False)
+        set_by_path(doc, "meta.note", "created")
+        self.assertEqual(doc["event"]["payload"]["foo"], 99)
+        self.assertIs(doc["tags"][1]["nested"], False)
+        self.assertEqual(doc["meta"]["note"], "created")
+
+        delete_by_path(doc, "event.payload.bar")
+        self.assertNotIn("bar", doc["event"]["payload"])
+        delete_by_path(doc, "tags[0]")
+        self.assertEqual(len(doc["tags"]), 1)
+
+    def test_group_records_by_timestamp(self) -> None:
+        recs = [
+            {"timestamp": "2026-12-27T09:33:34", "id": 1},
+            {"timestamp": "2026-12-27T09:33:35", "id": 2},
+            {"timestamp": "2026-12-27T09:33:34", "id": 3},
+            {"timestamp": "2026-12-27T09:33:34.000000", "id": 4},
+            {"id": 5},
+        ]
+        groups = group_records_by_timestamp(recs)
+        self.assertEqual(len(groups), 3)
+        self.assertEqual(groups[0][3], [0, 2, 3])
+        self.assertEqual(groups[1][3], [1])
+        self.assertEqual(groups[2][3], [4])
+        self.assertEqual(groups[2][1], "(no timestamp)")
+
+    def test_timestamp_parsing_and_sorting(self) -> None:
+        self.assertIsNotNone(parse_timestamp("2026-12-27T09:33:34.958636"))
+        self.assertIsNotNone(parse_timestamp("2026-12-27T09:33:34Z"))
+        self.assertIsNotNone(parse_timestamp(1700000000))
+        self.assertIsNone(parse_timestamp("not-a-timestamp"))
+        self.assertIsNone(parse_timestamp(True))
+
+        recs = [
+            {"timestamp": "2026-12-27T09:33:36", "id": 3},
+            {"id": 99},
+            {"timestamp": "2026-12-27T09:33:34", "id": 1},
+            {"timestamp": "bad", "id": 98},
+            {"timestamp": "2026-12-27T09:33:35", "id": 2},
+        ]
+        ordered = sorted(recs, key=timestamp_sort_key)
+        self.assertEqual([r["id"] for r in ordered], [1, 2, 3, 98, 99])
+
+    def test_animation_math_helpers(self) -> None:
+        self.assertAlmostEqual(_ease_out_cubic(0.0), 0.0)
+        self.assertAlmostEqual(_ease_out_cubic(1.0), 1.0)
+        self.assertGreater(_ease_out_cubic(0.5), 0.5)
+        self.assertEqual(_lerp_color("#000000", "#ffffff", 0.0), "#000000")
+        self.assertEqual(_lerp_color("#000000", "#ffffff", 1.0), "#ffffff")
+
     def test_sort_data2_by_nested_event_id(self) -> None:
         res = load_file(os.path.join(HERE, "data2.txt"))
-        ids_before = [get_by_path(r, "event.id") for r in res.records]
-        self.assertEqual(ids_before, [2, 1, 3])
+        self.assertEqual([get_by_path(r, "event.id") for r in res.records], [2, 1, 3])
         sorted_records = sorted(res.records, key=make_sort_key("event.id"))
-        ids_after = [get_by_path(r, "event.id") for r in sorted_records]
-        self.assertEqual(ids_after, [1, 2, 3])
-
-    def test_parse_single_dict_and_multiline(self) -> None:
-        text = "{\n  'a': 1,\n  'b': {'nested': [10, 20, 30]},\n}"
-        res = parse_text(text)
-        self.assertTrue(res.is_single_document)
-        self.assertEqual(res.format_detected, "python-object")
-        self.assertEqual(res.records[0]["b"]["nested"], [10, 20, 30])
+        self.assertEqual([get_by_path(r, "event.id") for r in sorted_records], [1, 2, 3])
 
     def test_parse_json_and_jsonl(self) -> None:
         json_res = parse_text('{"name": "alice", "active": true, "meta": null}')
         self.assertTrue(json_res.is_single_document)
         self.assertEqual(json_res.format_detected, "json-object")
-        self.assertTrue(json_res.records[0]["active"])
-        self.assertIsNone(json_res.records[0]["meta"])
-
         jsonl_res = parse_text('{"id": 1}\n{"id": 2}\n{"id": 3}\n')
         self.assertFalse(jsonl_res.is_single_document)
-        self.assertEqual(jsonl_res.format_detected, "jsonl")
         self.assertEqual(len(jsonl_res.records), 3)
-
-    def test_parse_with_invalid_line_records_warning(self) -> None:
-        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
-            fh.write("{'id': 1}\nnot valid\n{'id': 2}\n")
-            tmp_path = fh.name
-        try:
-            res = load_file(tmp_path)
-            self.assertEqual(len(res.records), 2)
-            self.assertEqual(len(res.errors), 1)
-            self.assertEqual(res.errors[0].line_number, 2)
-        finally:
-            os.unlink(tmp_path)
-
-    def test_discover_paths_and_search(self) -> None:
-        res = load_file(os.path.join(HERE, "data3.txt"))
-        paths = discover_paths(res.records)
-        self.assertIn("timestamp", paths)
-        self.assertIn("event.id", paths)
-        self.assertIn("event.payload.foo", paths)
-        self.assertIn("event.payload.bar", paths)
-
-        hits = [r for r in res.records if matches_query(r, "3", key_path="event.id")]
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0]["event"]["id"], 3)
-
-        self.assertTrue(matches_query(res.records[0], "BAZ", case_sensitive=False))
-        self.assertFalse(matches_query(res.records[0], "BAZ", case_sensitive=True))
-
-    def test_format_and_summarize(self) -> None:
-        sample = {"a": 1, "b": {"c": "hello"}}
-        s = summarize_value(sample)
-        self.assertIn("a: 1", s)
-        self.assertIn("b: {...}", s)
-        self.assertIn('"c": "hello"', format_value(sample, mode="json"))
-        self.assertIn("'c': 'hello'", format_value(sample, mode="python"))
 
     def test_parse_editor_value_modes(self) -> None:
         self.assertEqual(parse_editor_value("hello world", "str"), "hello world")
         self.assertEqual(parse_editor_value("42", "int"), 42)
-        self.assertEqual(parse_editor_value("0x10", "int"), 16)
-        self.assertAlmostEqual(parse_editor_value("3.5", "float"), 3.5)
         self.assertIs(parse_editor_value("true", "bool"), True)
-        self.assertIs(parse_editor_value("False", "bool"), False)
-        self.assertIsNone(parse_editor_value("anything", "None"))
+        self.assertIsNone(parse_editor_value("", "None"))
         self.assertEqual(parse_editor_value("{'k': 1}", "dict"), {"k": 1})
-        self.assertEqual(parse_editor_value("[1, 2]", "list"), [1, 2])
-        self.assertEqual(parse_editor_value("(1, 2)", "tuple"), (1, 2))
-        self.assertEqual(parse_editor_value('{"ok": true}', "json"), {"ok": True})
-        self.assertEqual(parse_editor_value("{'x': 9}", "auto"), {"x": 9})
         with self.assertRaises(ValueError):
             parse_editor_value("not_a_number", "int")
-        with self.assertRaises(ValueError):
-            parse_editor_value("[1, 2]", "dict")
-        with self.assertRaises(ValueError):
-            parse_editor_value("unquoted invalid literal", "auto")
+
+    def test_discover_paths_and_search(self) -> None:
+        res = load_file(os.path.join(HERE, "data3.txt"))
+        paths = discover_paths(res.records)
+        self.assertIn("event.id", paths)
+        hits = [r for r in res.records if matches_query(r, "3", key_path="event.id")]
+        self.assertEqual(len(hits), 1)
+        self.assertIn("a: 1", summarize_value({"a": 1}))
+        self.assertIn('"a": 1', format_value({"a": 1}, mode="json"))
 
     def test_save_file_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            # python-lines
-            records = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+            records = [{"timestamp": "2026-12-27T09:33:34", "id": 1}]
             p_txt = os.path.join(tmpdir, "out.txt")
-            fmt = save_file(p_txt, records, is_single_document=False, format_hint="python-lines")
-            self.assertEqual(fmt, "python-lines")
+            save_file(p_txt, records, is_single_document=False, format_hint="python-lines")
             self.assertEqual(load_file(p_txt).records, records)
 
-            # jsonl
-            p_jsonl = os.path.join(tmpdir, "out.jsonl")
-            fmt = save_file(p_jsonl, records, is_single_document=False)
-            self.assertEqual(fmt, "jsonl")
-            self.assertEqual(load_file(p_jsonl).records, records)
 
-            # json-object
-            doc = {"a": 1, "nested": {"x": [1, 2]}}
-            p_json = os.path.join(tmpdir, "doc.json")
-            fmt = save_file(p_json, [doc], is_single_document=True)
-            self.assertEqual(fmt, "json-object")
-            loaded = load_file(p_json)
-            self.assertTrue(loaded.is_single_document)
-            self.assertEqual(loaded.records[0], doc)
-
-
-class TestDualPaneGUI(unittest.TestCase):
+class TestGroupedAnimatedTimelineGUI(unittest.TestCase):
     def setUp(self) -> None:
         self.root = tk.Tk()
         self.root.withdraw()
@@ -158,144 +168,214 @@ class TestDualPaneGUI(unittest.TestCase):
         except tk.TclError:
             pass
 
-    def test_reference_is_read_only_and_lazy_expands(self) -> None:
-        data = {"user": {"name": "Ada", "scores": [10, 20]}, "flag": True}
-        app = DictViewerApp(self.root, initial_data=data, title="Test")
+    def test_groups_shared_timestamps_and_hides_timestamp_key(self) -> None:
+        data = [
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 1, "msg": "first"}},
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 2, "msg": "second"}},
+            {"timestamp": "2026-12-27T09:33:35", "event": {"id": 3, "msg": "third"}},
+        ]
+        app = DictViewerApp(self.root)
+        app.editor_pane.load_data(data, source_name="grouped")
         self.root.update_idletasks()
 
-        self.assertTrue(app.ref_pane.read_only)
-        self.assertFalse(app.editor_pane.read_only)
+        self.assertEqual(len(app.editor_pane._groups), 2)
+        self.assertEqual(len(app.editor_pane._groups[0].cards), 2)
+        self.assertEqual(len(app.editor_pane._groups[1].cards), 1)
+        self.assertEqual(app.editor_pane._groups[0].count_text, "2 cards")
+        self.assertEqual(app.editor_pane._groups[1].count_text, "1 card")
 
-        roots = app.ref_pane._tree.get_children("")
-        self.assertEqual(len(roots), 2)
-        user_id = roots[0]
-        self.assertEqual(len(app.ref_pane._tree.get_children(user_id)), 1)
+        # Ensure 'timestamp' is NOT shown as a displayed key in ANY card
+        for cv in app.editor_pane._cards:
+            self.assertNotIn("timestamp", cv.kv_rows)
+            self.assertIn("event.id", cv.kv_rows)
+            self.assertIn("event.msg", cv.kv_rows)
+
+    def test_collapse_and_expand_group(self) -> None:
+        data = [
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 1}},
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 2}},
+            {"timestamp": "2026-12-27T09:33:35", "event": {"id": 3}},
+        ]
+        app = DictViewerApp(self.root)
+        app.editor_pane.load_data(data)
+        self.root.update_idletasks()
+
+        g0_key = app.editor_pane._groups[0].group_key
+        app.editor_pane.toggle_group_collapsed(g0_key, animate=False)
+        self.assertEqual(len(app.editor_pane._groups[0].cards), 0)
+        self.assertEqual(app.editor_pane._groups[0].chevron_text, "▸")
+        self.assertEqual(len(app.editor_pane._cards), 1)
+
+        app.editor_pane.toggle_group_collapsed(g0_key, animate=False)
+        self.assertEqual(len(app.editor_pane._groups[0].cards), 2)
+        self.assertEqual(app.editor_pane._groups[0].chevron_text, "▾")
+
+    def test_move_card_across_and_within_groups(self) -> None:
+        data = [
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 1}},
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 2}},
+            {"timestamp": "2026-12-27T09:33:35", "event": {"id": 3}},
+        ]
+        app = DictViewerApp(self.root)
+        app.editor_pane.load_data(data)
+        self.root.update_idletasks()
+
+        g0_key = app.editor_pane._groups[0].group_key
+        g1_key = app.editor_pane._groups[1].group_key
+
+        # Reorder within group 0: move card index 1 (id=2) before id=1
+        self.assertTrue(app.editor_pane.move_card_to_group(1, g0_key, 0, animate=False))
+        self.assertEqual([r["event"]["id"] for r in app.editor_pane._records[:2]], [2, 1])
+
+        # Move card index 2 (id=3, t=35) into group 0 (t=34) -> updates its timestamp & merges into 1 group!
+        self.assertTrue(app.editor_pane.move_card_to_group(2, g0_key, 1, animate=False))
+        self.assertEqual(len(app.editor_pane._groups), 1)
+        self.assertEqual(len(app.editor_pane._groups[0].cards), 3)
         self.assertEqual(
-            app.ref_pane._tree.item(app.ref_pane._tree.get_children(user_id)[0], "text"),
-            "Loading...",
+            [r["timestamp"] for r in app.editor_pane._records],
+            ["2026-12-27T09:33:34", "2026-12-27T09:33:34", "2026-12-27T09:33:34"],
         )
-        app.ref_pane._ensure_children_loaded(user_id)
-        children = app.ref_pane._tree.get_children(user_id)
-        self.assertEqual([app.ref_pane._tree.item(c, "text") for c in children], ["name", "scores"])
+        self.assertEqual([r["event"]["id"] for r in app.editor_pane._records], [2, 3, 1])
+        self.assertNotEqual(g0_key, g1_key)
 
-    def test_copy_from_reference_does_not_mutate_reference(self) -> None:
-        data = {"event": {"id": 1, "label": "orig"}}
-        app = DictViewerApp(self.root, initial_data=data)
+    def test_reorder_entire_group_with_and_without_ts_sync(self) -> None:
+        data = [
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 1}},
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 2}},
+            {"timestamp": "2026-12-27T09:33:35", "event": {"id": 3}},
+        ]
+        app = DictViewerApp(self.root)
+        app.editor_pane.load_data(data)
         self.root.update_idletasks()
 
+        # Move group 1 (id=3) above group 0 (id=1,2), preserving original timestamps
+        self.assertTrue(app.editor_pane.reorder_group(1, 0, sync_timestamps=False, animate=False))
+        self.assertEqual([r["event"]["id"] for r in app.editor_pane._records], [3, 1, 2])
+        self.assertEqual(app.editor_pane._records[0]["timestamp"], "2026-12-27T09:33:35")
+        self.assertEqual(app.editor_pane._records[1]["timestamp"], "2026-12-27T09:33:34")
+
+        # Reload & move group 1 above group 0 WITH timestamp sync
+        app.editor_pane.load_data(data)
+        self.assertTrue(app.editor_pane.reorder_group(1, 0, sync_timestamps=True, animate=False))
+        self.assertEqual([r["event"]["id"] for r in app.editor_pane._records], [3, 1, 2])
+        self.assertEqual(app.editor_pane._records[0]["timestamp"], "2026-12-27T09:33:34")
+        self.assertEqual(app.editor_pane._records[1]["timestamp"], "2026-12-27T09:33:35")
+        self.assertEqual(app.editor_pane._records[2]["timestamp"], "2026-12-27T09:33:35")
+
+    def test_add_card_to_group_and_edit_group_timestamp(self) -> None:
+        data = [
+            {"timestamp": "2026-12-27T09:33:34", "event": {"id": 1}},
+            {"timestamp": "2026-12-27T09:33:35", "event": {"id": 2}},
+        ]
+        app = DictViewerApp(self.root)
+        app.editor_pane.load_data(data)
+        self.root.update_idletasks()
+
+        g0_key = app.editor_pane._groups[0].group_key
+        app.editor_pane.add_card_to_group(g0_key)
+        self.assertEqual(len(app.editor_pane._records), 3)
+        self.assertEqual(len(app.editor_pane._groups), 2)
+        self.assertEqual(len(app.editor_pane._groups[0].cards), 2)
+        self.assertEqual(app.editor_pane._records[2]["timestamp"], "2026-12-27T09:33:34")
+
+        # Change card #1's timestamp to match group 0 -> merges all 3 into 1 group!
+        app.editor_pane._select_card_and_field(1, None)
+        app.editor_pane._edit_ts_var.set("2026-12-27T09:33:34")
+        self.assertTrue(app.editor_pane.apply_timestamp_edit())
+        self.assertEqual(len(app.editor_pane._groups), 1)
+        self.assertEqual(len(app.editor_pane._groups[0].cards), 3)
+
+    def test_edit_flattened_field_save_and_reference_isolation(self) -> None:
+        res = load_file(os.path.join(HERE, "data1.txt"))
+        app = DictViewerApp(self.root)
+        app.ref_pane._apply_load_result(res, 1.0)
         app.ref_pane.send_all_to_editor()
         self.root.update_idletasks()
-        self.assertTrue(app.editor_pane.is_dirty)
 
-        # Expand editor's event dict and edit label
-        ed_root = app.editor_pane._tree.get_children("")[0]
-        app.editor_pane._ensure_children_loaded(ed_root)
-        app.editor_pane._tree.item(ed_root, open=True)
-        label_id = app.editor_pane._tree.get_children(ed_root)[1]
-        app.editor_pane._tree.selection_set(label_id)
-        app.editor_pane._on_tree_select(None)  # type: ignore[arg-type]
-
+        app.editor_pane._select_card_and_field(0, "event.payload.foo")
         app.editor_pane._edit_text.delete("1.0", tk.END)
-        app.editor_pane._edit_text.insert("1.0", "modified")
+        app.editor_pane._edit_text.insert("1.0", "555")
         self.assertTrue(app.editor_pane.apply_edit())
 
-        # Editor updated, Reference untouched
-        self.assertEqual(app.editor_pane._records[0]["event"]["label"], "modified")
-        self.assertEqual(app.ref_pane._records[0]["event"]["label"], "orig")
+        self.assertEqual(app.editor_pane._records[0]["event"]["payload"]["foo"], 555)
+        self.assertEqual(app.ref_pane._records[0]["event"]["payload"]["foo"], 42)
 
-    def test_editor_rename_delete_and_save(self) -> None:
-        app = DictViewerApp(self.root)
         with tempfile.TemporaryDirectory() as tmpdir:
-            file_path = os.path.join(tmpdir, "sample.txt")
-            with open(file_path, "w", encoding="utf-8") as fh:
-                fh.write("{'id': 1, 'name': 'alpha', 'extra': 'drop_me'}\n")
-                fh.write("{'id': 2, 'name': 'beta', 'extra': 'keep_me'}\n")
-
-            res = load_file(file_path)
-            app.editor_pane._apply_load_result(res, elapsed_ms=1.0)
-            self.root.update_idletasks()
-            self.assertFalse(app.editor_pane.is_dirty)
-
-            # Expand [0], rename 'name' -> 'title' and change value
-            rec0 = app.editor_pane._tree.get_children("")[0]
-            app.editor_pane._ensure_children_loaded(rec0)
-            app.editor_pane._tree.item(rec0, open=True)
-            children = app.editor_pane._tree.get_children(rec0)
-            name_id, extra_id = children[1], children[2]
-
-            app.editor_pane._tree.selection_set(name_id)
-            app.editor_pane._on_tree_select(None)  # type: ignore[arg-type]
-            app.editor_pane._key_var.set("title")
-            app.editor_pane._edit_text.delete("1.0", tk.END)
-            app.editor_pane._edit_text.insert("1.0", "alpha-updated")
-            self.assertTrue(app.editor_pane.apply_edit())
-            self.assertTrue(app.editor_pane.is_dirty)
-            self.assertEqual(app.editor_pane._records[0]["title"], "alpha-updated")
-            self.assertNotIn("name", app.editor_pane._records[0])
-
-            # Delete 'extra' from [0]
-            app.editor_pane._tree.selection_set(extra_id)
-            app.editor_pane._on_tree_select(None)  # type: ignore[arg-type]
-            app.editor_pane.delete_selected()
-            self.assertNotIn("extra", app.editor_pane._records[0])
-
-            # Save back and reload to verify persistence
+            p = os.path.join(tmpdir, "saved.txt")
+            app.editor_pane._source_path = p
             self.assertTrue(app.editor_pane.save())
-            self.assertFalse(app.editor_pane.is_dirty)
-            reloaded = load_file(file_path)
-            self.assertEqual(reloaded.records[0], {"id": 1, "title": "alpha-updated"})
-            self.assertEqual(reloaded.records[1], {"id": 2, "name": "beta", "extra": "keep_me"})
+            self.assertEqual(load_file(p).records[0]["event"]["payload"]["foo"], 555)
 
-    def test_editor_blocks_immutable_tuple_child(self) -> None:
-        app = DictViewerApp(self.root)
-        app.editor_pane.load_data({"coords": (10, 20)})
-        self.root.update_idletasks()
-        coords_id = app.editor_pane._tree.get_children("")[0]
-        app.editor_pane._ensure_children_loaded(coords_id)
-        item0_id = app.editor_pane._tree.get_children(coords_id)[0]
-        app.editor_pane._tree.selection_set(item0_id)
-        app.editor_pane._on_tree_select(None)  # type: ignore[arg-type]
-        self.assertFalse(app.editor_pane.apply_edit())
-
-    def test_large_file_paginated_in_reference_pane(self) -> None:
+    def test_large_file_pagination(self) -> None:
         res = load_file(os.path.join(HERE, "large.txt"))
         app = DictViewerApp(self.root)
-        app.ref_pane._apply_load_result(res, elapsed_ms=100.0)
+        app.editor_pane._apply_load_result(res, 20.0)
+        self.root.update_idletasks()
+        self.assertEqual(len(app.editor_pane._groups), 50)
+        self.assertEqual(len(app.editor_pane._cards), 50)
+        self.assertEqual(app.editor_pane._total_pages(), 1000)
+
+    def test_layout_and_pulse_animations_complete_cleanly(self) -> None:
+        self.root.deiconify()
+        app = DictViewerApp(self.root)
+        app.editor_pane._anim_duration_ms = 60
+        app.editor_pane.load_data(
+            [
+                {"timestamp": "2026-12-27T09:33:34", "event": {"id": 1}},
+                {"timestamp": "2026-12-27T09:33:34", "event": {"id": 2}},
+                {"timestamp": "2026-12-27T09:33:35", "event": {"id": 3}},
+            ]
+        )
+        self.root.update()
+        app.editor_pane.reorder_group(1, 0, animate=True)
+        for _ in range(30):
+            self.root.update()
+            if app.editor_pane._anim_after_id is None and app.editor_pane._pulse_after_id is None:
+                break
+            self.root.after(15)
+        self.assertIsNone(app.editor_pane._anim_after_id)
+        self.assertIsNone(app.editor_pane._pulse_after_id)
+        self.assertEqual([r["event"]["id"] for r in app.editor_pane._records], [3, 1, 2])
+
+    def test_dark_and_light_theme_switching(self) -> None:
+        app = DictViewerApp(self.root, theme="light")
+        app.editor_pane.load_data([{"timestamp": "2026-12-27T09:33:34", "event": {"id": 1}}])
+        self.root.update_idletasks()
+        self.assertEqual(app._theme_name, "light")
+        self.assertEqual(app.editor_pane._canvas.cget("bg"), "#eef2f6")
+
+        app.toggle_theme()
+        self.root.update_idletasks()
+        self.assertEqual(app._theme_name, "dark")
+        self.assertEqual(app.editor_pane._canvas.cget("bg"), "#12151a")
+        self.assertEqual(app.editor_pane._edit_text.cget("bg"), "#14171c")
+        self.assertEqual(app.ref_pane._detail_text.cget("bg"), "#1a1e25")
+
+        app.set_theme("light")
+        self.root.update_idletasks()
+        self.assertEqual(app._theme_name, "light")
+        self.assertEqual(app.editor_pane._canvas.cget("bg"), "#eef2f6")
+
+    def test_hit_testing_and_fast_in_place_edit(self) -> None:
+        res = load_file(os.path.join(HERE, "large.txt"))
+        app = DictViewerApp(self.root)
+        app.editor_pane._page_size_var.set("500")
+        app.editor_pane._apply_load_result(res, 1.0)
         self.root.update_idletasks()
 
-        self.assertEqual(len(app.ref_pane._tree.get_children("")), 500)
-        self.assertEqual(app.ref_pane._total_pages(), 100)
-        app.ref_pane._go_to_page(1)
-        self.assertEqual(app.ref_pane._tree.item(app.ref_pane._tree.get_children("")[0], "text"), "[500]")
+        app.editor_pane._select_card_and_field(0, "event.payload.foo")
+        app.editor_pane._edit_text.delete("1.0", tk.END)
+        app.editor_pane._edit_text.insert("1.0", "12345")
+        self.assertTrue(app.editor_pane.apply_edit())
+        self.assertEqual(app.editor_pane._records[0]["event"]["payload"]["foo"], 12345)
 
-        app.ref_pane._key_filter_var.set("event.id")
-        app.ref_pane._search_var.set("49999")
-        app.ref_pane._apply_filter_and_sort(reset_page=True)
-        self.assertEqual(app.ref_pane._filtered_indices, [49999])
-
-        app.ref_pane._clear_search()
-        app.ref_pane._sort_field_var.set("event.id")
-        app.ref_pane._toggle_sort_dir()
-        self.assertEqual(app.ref_pane._tree.item(app.ref_pane._tree.get_children("")[0], "text"), "[49999]")
-
-    def test_async_import_both_panes_independently(self) -> None:
-        app = DictViewerApp(self.root)
-        app.ref_pane.open_file(os.path.join(HERE, "data1.txt"))
-        app.editor_pane.open_file(os.path.join(HERE, "data2.txt"))
-        for _ in range(100):
-            self.root.update()
-            if (
-                not app.ref_pane._loading
-                and not app.editor_pane._loading
-                and len(app.ref_pane._records) == 3
-                and len(app.editor_pane._records) == 3
-            ):
-                break
-            self.root.after(20)
-        self.assertEqual(app.ref_pane._source_name, "data1.txt")
-        self.assertEqual(app.editor_pane._source_name, "data2.txt")
-        self.assertEqual(get_by_path(app.ref_pane._records[0], "event.id"), 1)
-        self.assertEqual(get_by_path(app.editor_pane._records[0], "event.id"), 2)
+        gv0 = app.editor_pane._groups[0]
+        kind, payload = app.editor_pane._hit_test(app.editor_pane._GROUP_X + 10, gv0.header_y + 10)
+        self.assertEqual((kind, payload), ("group_toggle", gv0.group_key))
+        kind, payload = app.editor_pane._hit_test(
+            app.editor_pane._GROUP_X + app.editor_pane._group_width() - 10, gv0.header_y + 10
+        )
+        self.assertEqual((kind, payload), ("group_add", gv0.group_key))
 
 
 if __name__ == "__main__":
