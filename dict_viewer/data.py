@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
+import math
 
 
 def flatten_dictionary_items(
@@ -20,6 +22,49 @@ def flatten_dictionary_items(
     return items
 
 
+def timestamp_sort_key(value: object) -> float:
+    if isinstance(value, str):
+        try:
+            iso_value = (
+                f"{value[:-1]}+00:00"
+                if value.endswith(("Z", "z"))
+                else value
+            )
+            parsed = datetime.fromisoformat(iso_value)
+        except ValueError as error:
+            raise ValueError(
+                "timestamp must be an ISO-8601 date/time string or Unix timestamp"
+            ) from error
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        try:
+            result = parsed.astimezone(timezone.utc).timestamp()
+        except (OverflowError, OSError) as error:
+            raise ValueError("timestamp is outside the supported date/time range") from error
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            result = float(value)
+        except OverflowError as error:
+            raise ValueError("timestamp must be a finite date/time") from error
+    else:
+        raise ValueError(
+            "timestamp must be an ISO-8601 date/time string or Unix timestamp"
+        )
+
+    if not math.isfinite(result):
+        raise ValueError("timestamp must be a finite date/time")
+    return result
+
+
+def sort_dictionaries_by_timestamp(
+    dictionaries: list[dict[object, object]],
+) -> list[tuple[int, dict[object, object]]]:
+    return sorted(
+        enumerate(dictionaries),
+        key=lambda entry: timestamp_sort_key(entry[1]["timestamp"]),
+    )
+
+
 def parse_dictionaries(text: str) -> list[dict[object, object]]:
     dictionaries: list[dict[object, object]] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
@@ -31,6 +76,12 @@ def parse_dictionaries(text: str) -> list[dict[object, object]]:
             raise ValueError(f"Line {line_number}: expected a Python dictionary") from error
         if not isinstance(value, dict):
             raise ValueError(f"Line {line_number}: expected a Python dictionary")
+        if "timestamp" not in value:
+            raise ValueError(f"Line {line_number}: dictionary is missing 'timestamp'")
+        try:
+            timestamp_sort_key(value["timestamp"])
+        except ValueError as error:
+            raise ValueError(f"Line {line_number}: {error}") from error
         dictionaries.append(value)
     return dictionaries
 

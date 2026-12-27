@@ -10,7 +10,9 @@ from .data import (
     flatten_dictionary_items,
     parse_dictionaries,
     parse_edited_value,
+    sort_dictionaries_by_timestamp,
     serialize_dictionaries,
+    timestamp_sort_key,
 )
 from .project_session import parse_session, serialize_session
 from .theme import load_themes
@@ -129,7 +131,9 @@ class DictionaryViewer:
         source_header = ttk.Frame(left, style="Panel.TFrame")
         source_header.pack(fill="x", pady=(0, 8))
         ttk.Label(
-            source_header, text="Source · read only", font=("TkDefaultFont", 11, "bold")
+            source_header,
+            text="Source · read only · timeline",
+            font=("TkDefaultFont", 11, "bold"),
         ).pack(side="left")
         ttk.Button(source_header, text="Clear", command=self.clear_source).pack(
             side="right"
@@ -137,9 +141,11 @@ class DictionaryViewer:
         ttk.Button(
             source_header, text="Import…", command=self.import_source_file
         ).pack(side="right", padx=(0, 8))
-        ttk.Label(right, text="Editable copy", font=("TkDefaultFont", 11, "bold")).pack(
-            anchor="w", pady=(0, 8)
-        )
+        ttk.Label(
+            right,
+            text="Editable copy · timeline",
+            font=("TkDefaultFont", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
         self.source_tree = self._create_tree(left)
         self.working_tree = self._create_tree(right)
         self.working_tree.bind("<Double-1>", self._begin_edit)
@@ -301,11 +307,12 @@ class DictionaryViewer:
     ) -> None:
         tree.delete(*tree.get_children())
         item_paths.clear()
-        for index, dictionary in enumerate(dictionaries):
+        ordered_dictionaries = sort_dictionaries_by_timestamp(dictionaries)
+        for index, dictionary in ordered_dictionaries:
             record = tree.insert(
                 "",
                 "end",
-                text=f"Dictionary {index + 1}",
+                text=f"{dictionary['timestamp']} · Dictionary {index + 1}",
                 values=("", "{...}"),
                 open=True,
             )
@@ -370,10 +377,20 @@ class DictionaryViewer:
         self._active_editor = None
         if commit and item in self._working_items:
             record_index, path = self._working_items[item]
+            edited_value = parse_edited_value(editor.get())
+            if path == ("timestamp",):
+                try:
+                    timestamp_sort_key(edited_value)
+                except ValueError as error:
+                    messagebox.showerror(
+                        "Invalid timestamp", str(error), parent=self.root
+                    )
+                    editor.destroy()
+                    return "break"
             parent = self._working[record_index]
             for key in path[:-1]:
                 parent = parent[key]
-            parent[path[-1]] = parse_edited_value(editor.get())
+            parent[path[-1]] = edited_value
             self._refresh_trees()
         editor.destroy()
         return "break"

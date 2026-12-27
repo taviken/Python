@@ -4,7 +4,9 @@ from dict_viewer.data import (
     flatten_dictionary_items,
     parse_dictionaries,
     parse_edited_value,
+    sort_dictionaries_by_timestamp,
     serialize_dictionaries,
+    timestamp_sort_key,
 )
 from dict_viewer.project_session import parse_session, serialize_session
 from dict_viewer.theme import load_themes
@@ -12,14 +14,15 @@ from dict_viewer.theme import load_themes
 
 def test_parse_dictionaries_reads_python_literals_one_per_line():
     dictionaries = parse_dictionaries(
-        "{'user': {'name': 'Ada'}, 'active': True}\n"
+        "{'timestamp': '2026-12-01T10:00:00', "
+        "'user': {'name': 'Ada'}, 'active': True}\n"
         "\n"
-        "{'count': 3}\n"
+        "{'timestamp': 1796122800, 'count': 3}\n"
     )
 
     assert dictionaries == [
-        {"user": {"name": "Ada"}, "active": True},
-        {"count": 3},
+        {"timestamp": "2026-12-01T10:00:00", "user": {"name": "Ada"}, "active": True},
+        {"timestamp": 1796122800, "count": 3},
     ]
 
 
@@ -33,12 +36,32 @@ def test_flatten_dictionary_items_returns_leaf_paths_and_keeps_empty_dicts():
     ]
 
 
+def test_timestamp_sort_key_orders_iso_and_unix_timestamps():
+    assert timestamp_sort_key("2026-12-01T00:00:00Z") < timestamp_sort_key(
+        1796122800
+    )
+
+
+def test_sort_dictionaries_by_timestamp_returns_chronological_order():
+    dictionaries = [
+        {"timestamp": "2026-12-02T00:00:00Z"},
+        {"timestamp": 1},
+        {"timestamp": "2026-12-01T00:00:00Z"},
+    ]
+
+    ordered = sort_dictionaries_by_timestamp(dictionaries)
+
+    assert [index for index, _dictionary in ordered] == [1, 2, 0]
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
         ("not a dictionary", "Line 1"),
         ("[1, 2]", "Line 1"),
-        ("{'valid': 1}\ninvalid", "Line 2"),
+        ("{'timestamp': 1, 'valid': 1}\ninvalid", "Line 2"),
+        ("{'valid': 1}", "missing 'timestamp'"),
+        ("{'timestamp': 'not a time'}", "ISO-8601 date/time string or Unix timestamp"),
     ],
 )
 def test_parse_dictionaries_reports_invalid_lines(text, message):
@@ -80,8 +103,8 @@ def test_load_themes_rejects_missing_colors(tmp_path):
 
 
 def test_project_session_round_trip_preserves_source_and_edited_working_copy():
-    source = [{"nested": {"values": (1, 2)}, "enabled": True}]
-    working = [{"nested": {"values": [3, 4]}, "enabled": False}]
+    source = [{"timestamp": "2026-12-01T00:00:00Z", "nested": {"values": (1, 2)}, "enabled": True}]
+    working = [{"timestamp": "2026-12-02T00:00:00Z", "nested": {"values": [3, 4]}, "enabled": False}]
 
     encoded = serialize_session(source, working)
 
