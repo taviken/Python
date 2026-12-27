@@ -470,3 +470,130 @@ def format_path_segment(parent_path: str, label: str) -> str:
 
 def is_container(value: Any) -> bool:
     return _is_mapping_or_sequence(value)
+
+
+def parse_editor_value(raw_text: str, mode: str = "auto") -> Any:
+    """Parse user-entered text into a Python value according to the selected mode.
+
+    Raises ValueError with a concise message if the input cannot be parsed as that type.
+    """
+    m = mode.lower()
+    if m == "str":
+        return raw_text
+    if m == "none":
+        return None
+
+    stripped = raw_text.strip()
+    if m == "bool":
+        lower = stripped.lower()
+        if lower in ("true", "1", "yes"):
+            return True
+        if lower in ("false", "0", "no"):
+            return False
+        raise ValueError("Enter True/False (or 1/0, yes/no) for bool.")
+    if m == "int":
+        try:
+            return int(stripped, 0)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer: {exc}") from exc
+    if m == "float":
+        try:
+            return float(stripped)
+        except ValueError as exc:
+            raise ValueError(f"Invalid float: {exc}") from exc
+    if m == "json":
+        try:
+            return json.loads(stripped)
+        except Exception as exc:
+            raise ValueError(f"Invalid JSON: {exc}") from exc
+    if m in ("dict", "list", "tuple"):
+        try:
+            val = ast.literal_eval(stripped)
+        except Exception:
+            try:
+                val = json.loads(stripped)
+            except Exception as exc:
+                raise ValueError(f"Invalid {m} literal: {exc}") from exc
+        if m == "dict" and not isinstance(val, dict):
+            raise ValueError(f"Expected dict, got {type_name(val)}.")
+        if m == "list" and not isinstance(val, list):
+            raise ValueError(f"Expected list, got {type_name(val)}.")
+        if m == "tuple" and not isinstance(val, tuple):
+            raise ValueError(f"Expected tuple, got {type_name(val)}.")
+        return val
+
+    # Default: auto (Python literal, then JSON literal)
+    if not stripped:
+        raise ValueError("Value is empty. Enter a literal or choose 'str' / 'None'.")
+    try:
+        return ast.literal_eval(stripped)
+    except Exception as py_err:
+        try:
+            return json.loads(stripped)
+        except Exception:
+            raise ValueError(
+                f"Could not parse literal ({py_err}). Quote text or choose type 'str'."
+            ) from py_err
+
+
+def infer_save_format(
+    path: str,
+    format_hint: Optional[str] = None,
+    is_single_document: bool = False,
+) -> str:
+    """Choose an output serialization format based on extension and original format."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".jsonl", ".ndjson"):
+        return "jsonl"
+    if ext == ".json":
+        return "json-object" if is_single_document else "json-list"
+    if format_hint in ("python-lines", "jsonl", "python-object", "python-list", "json-object", "json-list"):
+        if is_single_document and format_hint.endswith("-lines"):
+            return "python-object" if format_hint.startswith("python") else "json-object"
+        return format_hint
+    return "python-object" if is_single_document else "python-lines"
+
+
+def save_file(
+    path: str,
+    records: List[Any],
+    is_single_document: bool = False,
+    format_hint: Optional[str] = None,
+    encoding: str = "utf-8",
+) -> str:
+    """Serialize records back to disk, returning the format used."""
+    fmt = infer_save_format(path, format_hint=format_hint, is_single_document=is_single_document)
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    with open(abs_path, "w", encoding=encoding, newline="\n") as fh:
+        if fmt == "python-lines":
+            for idx, rec in enumerate(records):
+                if idx > 0:
+                    fh.write("\n")
+                fh.write(repr(rec))
+        elif fmt == "jsonl":
+            for idx, rec in enumerate(records):
+                if idx > 0:
+                    fh.write("\n")
+                fh.write(json.dumps(rec, ensure_ascii=False, default=str))
+        elif fmt == "json-object":
+            payload = records[0] if records else {}
+            json.dump(payload, fh, indent=2, ensure_ascii=False, default=str)
+        elif fmt == "json-list":
+            json.dump(records, fh, indent=2, ensure_ascii=False, default=str)
+        elif fmt == "python-object":
+            payload = records[0] if records else {}
+            fh.write(pprint.pformat(payload, indent=2, width=100, sort_dicts=False))
+        elif fmt == "python-list":
+            fh.write(pprint.pformat(records, indent=2, width=100, sort_dicts=False))
+        else:
+            for idx, rec in enumerate(records):
+                if idx > 0:
+                    fh.write("\n")
+                fh.write(repr(rec))
+            fmt = "python-lines"
+
+    return fmt

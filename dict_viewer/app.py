@@ -1,7 +1,12 @@
-"""Pure-Python tkinter / ttk viewer for dictionaries and dict-per-line files."""
+"""Pure-Python tkinter / ttk dual-pane dictionary viewer & editor.
+
+Left pane:  Read-only reference viewer with its own Import button.
+Right pane: Editable dictionary pane with inline editing, add/delete, and Save/Save As.
+"""
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -11,7 +16,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     from .data_loader import (
@@ -24,6 +29,8 @@ try:
         load_file,
         make_sort_key,
         matches_query,
+        parse_editor_value,
+        save_file,
         summarize_value,
         type_name,
     )
@@ -38,21 +45,55 @@ except ImportError:
         load_file,
         make_sort_key,
         matches_query,
+        parse_editor_value,
+        save_file,
         summarize_value,
         type_name,
     )
 
 
 _PLACEHOLDER_TAG = "__placeholder__"
-_MAX_RECENT = 8
 _MAX_EXPAND_NODES = 1500
 _PAGE_SIZES = ("100", "250", "500", "1000", "5000")
 _ORIGINAL_ORDER = "<original order>"
 _ALL_KEYS = "<all keys>"
+_VALUE_TYPES = ("auto", "str", "int", "float", "bool", "None", "dict", "list", "tuple", "json")
+
+
+def _detect_fonts() -> Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]:
+    if sys.platform == "darwin":
+        return (
+            ("SF Pro Text", 12),
+            ("SF Pro Text", 12, "bold"),
+            ("SF Pro Text", 11),
+            ("Menlo", 11),
+        )
+    if sys.platform.startswith("linux"):
+        return (
+            ("DejaVu Sans", 9),
+            ("DejaVu Sans", 9, "bold"),
+            ("DejaVu Sans", 8),
+            ("DejaVu Sans Mono", 10),
+        )
+    return (
+        ("Segoe UI", 9),
+        ("Segoe UI", 9, "bold"),
+        ("Segoe UI", 8),
+        ("Consolas", 10),
+    )
 
 
 class _NodeMeta:
-    __slots__ = ("key_label", "path", "value", "loaded", "is_record_root")
+    __slots__ = (
+        "key_label",
+        "path",
+        "value",
+        "loaded",
+        "is_record_root",
+        "parent_container",
+        "entry_key",
+        "parent_item_id",
+    )
 
     def __init__(
         self,
@@ -61,29 +102,132 @@ class _NodeMeta:
         value: Any,
         loaded: bool = False,
         is_record_root: bool = False,
+        parent_container: Any = None,
+        entry_key: Any = None,
+        parent_item_id: str = "",
     ) -> None:
         self.key_label = key_label
         self.path = path
         self.value = value
         self.loaded = loaded
         self.is_record_root = is_record_root
+        self.parent_container = parent_container
+        self.entry_key = entry_key
+        self.parent_item_id = parent_item_id
 
 
-class DictViewerApp:
-    """Interactive tkinter/ttk viewer for nested dicts and large dict-per-line files."""
+class _AddEntryDialog(tk.Toplevel):
+    """Modal dialog for adding a dict key/value, list item, or top-level record."""
 
     def __init__(
         self,
-        root: tk.Tk,
-        initial_path: Optional[str] = None,
-        initial_data: Any = None,
-        title: str = "Dict Viewer",
+        parent: tk.Widget,
+        title: str,
+        need_key: bool,
+        mono_font: Tuple[str, ...],
+        prompt_text: str = "",
     ) -> None:
-        self.root = root
-        self.base_title = title
-        self.root.title(title)
-        self.root.geometry("1120x700")
-        self.root.minsize(760, 460)
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(True, True)
+        self.transient(parent.winfo_toplevel())
+        self.grab_set()
+
+        self.result: Optional[Tuple[Optional[str], Any]] = None
+        self._need_key = need_key
+
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        if prompt_text:
+            ttk.Label(frame, text=prompt_text, style="Muted.TLabel").pack(anchor=tk.W, pady=(0, 6))
+
+        if need_key:
+            key_row = ttk.Frame(frame)
+            key_row.pack(fill=tk.X, pady=(0, 6))
+            ttk.Label(key_row, text="Key:", width=6).pack(side=tk.LEFT)
+            self._key_var = tk.StringVar()
+            self._key_entry = ttk.Entry(key_row, textvariable=self._key_var, font=mono_font)
+            self._key_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        else:
+            self._key_var = None
+            self._key_entry = None
+
+        type_row = ttk.Frame(frame)
+        type_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(type_row, text="Type:", width=6).pack(side=tk.LEFT)
+        self._type_var = tk.StringVar(value="auto")
+        ttk.Combobox(
+            type_row,
+            textvariable=self._type_var,
+            values=_VALUE_TYPES,
+            state="readonly",
+            width=12,
+        ).pack(side=tk.LEFT)
+
+        ttk.Label(frame, text="Value:").pack(anchor=tk.W, pady=(4, 2))
+        self._val_text = tk.Text(frame, height=6, width=48, font=mono_font, wrap=tk.WORD)
+        self._val_text.pack(fill=tk.BOTH, expand=True)
+        self._val_text.insert("1.0", "{}" if not need_key else "''")
+
+        self._err_var = tk.StringVar()
+        ttk.Label(frame, textvariable=self._err_var, foreground="#b91c1c").pack(
+            anchor=tk.W, pady=(4, 6)
+        )
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill=tk.X)
+        ttk.Button(btn_row, text="Cancel", command=self.destroy).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btn_row, text="Add", command=self._on_ok).pack(side=tk.RIGHT)
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self._val_text.bind("<Control-Return>", lambda _e: self._on_ok())
+        if self._key_entry is not None:
+            self._key_entry.focus_set()
+        else:
+            self._val_text.focus_set()
+
+        self.geometry("460x300")
+        self.wait_visibility()
+        self.update_idletasks()
+
+    def _on_ok(self) -> None:
+        key: Optional[str] = None
+        if self._need_key and self._key_var is not None:
+            key = self._key_var.get()
+            if key == "":
+                self._err_var.set("Key cannot be empty.")
+                return
+
+        raw = self._val_text.get("1.0", "end-1c")
+        try:
+            val = parse_editor_value(raw, self._type_var.get())
+        except ValueError as exc:
+            self._err_var.set(str(exc))
+            return
+
+        self.result = (key, val)
+        self.destroy()
+
+
+class DictPane(ttk.Frame):
+    """Reusable dictionary viewer pane with async loading, filter, sort, paging, and lazy tree."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        pane_title: str,
+        mono_font: Tuple[str, ...],
+        read_only: bool,
+        on_focus_cb: Optional[Callable[["DictPane"], None]] = None,
+        on_status_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.pane_title = pane_title
+        self._mono_font = mono_font
+        self.read_only = read_only
+        self._on_focus_cb = on_focus_cb
+        self._on_status_cb = on_status_cb
 
         # Data state
         self._records: List[Any] = []
@@ -94,13 +238,13 @@ class DictViewerApp:
         self._format_detected: str = ""
         self._parse_errors: List[Any] = []
         self._discovered_paths: List[str] = []
-        self._recent_files: List[str] = []
 
-        # Tree item metadata map: item_id -> _NodeMeta
+        # Tree item metadata
         self._nodes: Dict[str, _NodeMeta] = {}
         self._selected_meta: Optional[_NodeMeta] = None
+        self._selected_item_id: Optional[str] = None
 
-        # Pagination / filter / sort state
+        # View state
         self._page_size_var = tk.StringVar(value="500")
         self._page_index = 0
         self._page_entry_var = tk.StringVar(value="1")
@@ -110,212 +254,127 @@ class DictViewerApp:
         self._case_sensitive_var = tk.BooleanVar(value=False)
         self._sort_field_var = tk.StringVar(value=_ORIGINAL_ORDER)
         self._sort_desc = False
-        self._detail_mode_var = tk.StringVar(value="python")
-        self._wrap_var = tk.BooleanVar(value=True)
-
-        # Status / async load state
-        self._status_var = tk.StringVar(value="Ready — open a file to inspect dictionaries.")
-        self._meta_var = tk.StringVar(value="No selection")
-        self._path_var = tk.StringVar(value="")
         self._match_var = tk.StringVar(value="")
+        self._info_var = tk.StringVar(value="No file loaded")
+        self._path_var = tk.StringVar(value="")
+        self._meta_var = tk.StringVar(value="No selection")
+        self._wrap_enabled = True
+
+        # Async load state
         self._load_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._loading = False
-        self._cancel_load = False
-        self._filter_after_id: Optional[str] = None
-        self._last_parse_ms: Optional[float] = None
         self._load_token = 0
+        self._last_parse_ms: Optional[float] = None
+        self._filter_after_id: Optional[str] = None
 
-        self._configure_style()
-        self._build_menu()
-        self._build_ui()
-        self._bind_shortcuts()
+        self._build_pane_ui()
+        self.after(40, self._poll_load_queue)
 
-        # Start queue polling loop
-        self.root.after(40, self._poll_load_queue)
+    def _build_pane_ui(self) -> None:
+        # Pane Header
+        header_style = "RefHeader.TFrame" if self.read_only else "EditHeader.TFrame"
+        lbl_style = "RefTitle.TLabel" if self.read_only else "EditTitle.TLabel"
+        self._header = ttk.Frame(self, style=header_style, padding=(8, 6))
+        self._header.pack(fill=tk.X)
 
-        if initial_data is not None:
-            self.load_data(initial_data, source_name=title)
-        elif initial_path:
-            self.open_file(initial_path)
+        self._title_label = ttk.Label(self._header, text=self.pane_title, style=lbl_style)
+        self._title_label.pack(side=tk.LEFT)
 
-    # ------------------------------------------------------------------
-    # Styling & Layout
-    # ------------------------------------------------------------------
-    def _configure_style(self) -> None:
-        style = ttk.Style(self.root)
-        available = style.theme_names()
-        if "clam" in available:
-            style.theme_use("clam")
+        self._header_badge_var = tk.StringVar(value="READ-ONLY" if self.read_only else "EDITABLE")
+        badge_fg = "#475569" if self.read_only else "#1d4ed8"
+        badge_bg = "#e2e8f0" if self.read_only else "#dbeafe"
+        tk.Label(
+            self._header,
+            textvariable=self._header_badge_var,
+            fg=badge_fg,
+            bg=badge_bg,
+            font=("Segoe UI", 7, "bold") if sys.platform == "win32" else None,
+            padx=6,
+            pady=1,
+        ).pack(side=tk.LEFT, padx=(6, 0))
 
-        self._ui_font = ("Segoe UI", 9)
-        self._ui_font_bold = ("Segoe UI", 9, "bold")
-        self._mono_font = ("Consolas", 10)
-        if sys.platform == "darwin":
-            self._ui_font = ("SF Pro Text", 12)
-            self._ui_font_bold = ("SF Pro Text", 12, "bold")
-            self._mono_font = ("Menlo", 11)
-        elif sys.platform.startswith("linux"):
-            self._ui_font = ("DejaVu Sans", 9)
-            self._ui_font_bold = ("DejaVu Sans", 9, "bold")
-            self._mono_font = ("DejaVu Sans Mono", 10)
+        self._header_actions = ttk.Frame(self._header, style=header_style)
+        self._header_actions.pack(side=tk.RIGHT)
+        self._build_header_buttons(self._header_actions)
 
-        bg = "#f5f6f8"
-        surface = "#ffffff"
-        border = "#d4d8df"
-        accent = "#2563eb"
-        text = "#1f2937"
+        # Compact toolbar: Search + Filter + Sort
+        toolbar = ttk.Frame(self, padding=(6, 4))
+        toolbar.pack(fill=tk.X)
 
-        self.root.configure(bg=bg)
-        style.configure(".", font=self._ui_font, background=bg, foreground=text)
-        style.configure("TFrame", background=bg)
-        style.configure("Surface.TFrame", background=surface)
-        style.configure("TLabel", background=bg, foreground=text)
-        style.configure("Muted.TLabel", background=bg, foreground="#5b6472")
-        style.configure("Path.TLabel", background=surface, foreground="#1d4ed8", font=self._mono_font)
-        style.configure("Meta.TLabel", background=surface, foreground="#4b5563")
-        style.configure("TButton", padding=(8, 3))
-        style.configure("Toolbar.TButton", padding=(7, 2))
-        style.configure("Status.TFrame", background="#eaedf2")
-        style.configure("Status.TLabel", background="#eaedf2", foreground="#374151")
-        style.configure(
-            "Treeview",
-            background=surface,
-            fieldbackground=surface,
-            foreground=text,
-            rowheight=23,
-            borderwidth=0,
-            font=self._mono_font,
-        )
-        style.configure(
-            "Treeview.Heading",
-            background="#e9edf3",
-            foreground="#1f2937",
-            font=self._ui_font_bold,
-            borderwidth=1,
-            relief="flat",
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", "#dbeafe")],
-            foreground=[("selected", "#1e3a8a")],
-        )
-        style.map("Treeview.Heading", background=[("active", "#dde3ec")])
-        style.configure("TPanedwindow", background=border)
-        style.configure("TProgressbar", troughcolor="#dde2ea", background=accent)
+        search_row = ttk.Frame(toolbar)
+        search_row.pack(fill=tk.X)
 
-    def _build_menu(self) -> None:
-        menubar = tk.Menu(self.root)
-
-        file_menu = tk.Menu(menubar, tearoff=False)
-        file_menu.add_command(label="Open...", accelerator="Ctrl+O", command=self._prompt_open)
-        file_menu.add_command(label="Reload", accelerator="Ctrl+R", command=self.reload_current)
-        self._recent_menu = tk.Menu(file_menu, tearoff=False)
-        file_menu.add_cascade(label="Recent Files", menu=self._recent_menu)
-        file_menu.add_separator()
-        file_menu.add_command(label="Export Filtered as JSON...", command=self._export_filtered_json)
-        file_menu.add_command(label="Show Parse Warnings...", command=self._show_parse_warnings)
-        file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.root.destroy)
-        menubar.add_cascade(label="File", menu=file_menu)
-
-        edit_menu = tk.Menu(menubar, tearoff=False)
-        edit_menu.add_command(label="Copy Value", accelerator="Ctrl+C", command=self._copy_value)
-        edit_menu.add_command(label="Copy Key", command=self._copy_key)
-        edit_menu.add_command(label="Copy Path", command=self._copy_path)
-        edit_menu.add_separator()
-        edit_menu.add_command(label="Copy Formatted (Python)", command=lambda: self._copy_formatted("python"))
-        edit_menu.add_command(label="Copy Formatted (JSON)", command=lambda: self._copy_formatted("json"))
-        edit_menu.add_separator()
-        edit_menu.add_command(label="Find...", accelerator="Ctrl+F", command=self._focus_search)
-        menubar.add_cascade(label="Edit", menu=edit_menu)
-
-        view_menu = tk.Menu(menubar, tearoff=False)
-        view_menu.add_command(label="Expand All (capped)", command=self._expand_all_capped)
-        view_menu.add_command(label="Collapse All", command=self._collapse_all)
-        view_menu.add_separator()
-        view_menu.add_checkbutton(label="Word Wrap Detail", variable=self._wrap_var, command=self._apply_wrap)
-        menubar.add_cascade(label="View", menu=view_menu)
-
-        self.root.config(menu=menubar)
-        self._refresh_recent_menu()
-
-    def _build_ui(self) -> None:
-        # Top toolbar
-        toolbar = ttk.Frame(self.root, padding=(8, 6))
-        toolbar.pack(fill=tk.X, side=tk.TOP)
-
-        ttk.Button(toolbar, text="Open", style="Toolbar.TButton", command=self._prompt_open).pack(
-            side=tk.LEFT, padx=(0, 4)
-        )
-        ttk.Button(toolbar, text="Reload", style="Toolbar.TButton", command=self.reload_current).pack(
-            side=tk.LEFT, padx=(0, 10)
-        )
-
-        ttk.Label(toolbar, text="Search:").pack(side=tk.LEFT)
-        self._search_entry = ttk.Entry(toolbar, textvariable=self._search_var, width=22)
-        self._search_entry.pack(side=tk.LEFT, padx=(4, 4))
+        ttk.Label(search_row, text="Find:").pack(side=tk.LEFT)
+        self._search_entry = ttk.Entry(search_row, textvariable=self._search_var, width=16)
+        self._search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4))
         self._search_entry.bind("<Return>", lambda _e: self._apply_filter_and_sort(reset_page=True))
         self._search_entry.bind("<Escape>", lambda _e: self._clear_search())
         self._search_var.trace_add("write", lambda *_: self._schedule_filter())
 
-        ttk.Label(toolbar, text="in").pack(side=tk.LEFT, padx=(2, 2))
+        ttk.Label(search_row, text="in").pack(side=tk.LEFT)
         self._key_filter_combo = ttk.Combobox(
-            toolbar,
+            search_row,
             textvariable=self._key_filter_var,
             values=(_ALL_KEYS,),
             state="readonly",
-            width=18,
+            width=14,
         )
-        self._key_filter_combo.pack(side=tk.LEFT, padx=(2, 4))
+        self._key_filter_combo.pack(side=tk.LEFT, padx=(3, 4))
         self._key_filter_combo.bind(
             "<<ComboboxSelected>>", lambda _e: self._apply_filter_and_sort(reset_page=True)
         )
 
         ttk.Checkbutton(
-            toolbar,
-            text="Case",
+            search_row,
+            text="Aa",
             variable=self._case_sensitive_var,
             command=lambda: self._apply_filter_and_sort(reset_page=True),
-        ).pack(side=tk.LEFT, padx=(2, 4))
+        ).pack(side=tk.LEFT, padx=(0, 3))
 
-        ttk.Button(toolbar, text="Clear", style="Toolbar.TButton", command=self._clear_search).pack(
-            side=tk.LEFT, padx=(0, 10)
+        ttk.Button(search_row, text="Clear", style="Small.TButton", command=self._clear_search).pack(
+            side=tk.LEFT
         )
 
-        ttk.Label(toolbar, textvariable=self._match_var, style="Muted.TLabel").pack(side=tk.LEFT)
+        sort_row = ttk.Frame(toolbar, padding=(0, 3, 0, 0))
+        sort_row.pack(fill=tk.X)
 
-        # Sort controls on the right side of the toolbar
-        self._sort_dir_btn = ttk.Button(
-            toolbar, text="Asc ↑", width=7, style="Toolbar.TButton", command=self._toggle_sort_dir
-        )
-        self._sort_dir_btn.pack(side=tk.RIGHT, padx=(4, 0))
-
+        ttk.Label(sort_row, text="Sort:").pack(side=tk.LEFT)
         self._sort_combo = ttk.Combobox(
-            toolbar,
+            sort_row,
             textvariable=self._sort_field_var,
             values=(_ORIGINAL_ORDER,),
             state="readonly",
-            width=19,
+            width=18,
         )
-        self._sort_combo.pack(side=tk.RIGHT, padx=(4, 0))
+        self._sort_combo.pack(side=tk.LEFT, padx=(4, 4))
         self._sort_combo.bind(
             "<<ComboboxSelected>>", lambda _e: self._apply_filter_and_sort(reset_page=True)
         )
-        ttk.Label(toolbar, text="Sort:").pack(side=tk.RIGHT)
+        self._sort_dir_btn = ttk.Button(
+            sort_row, text="Asc ↑", width=7, style="Small.TButton", command=self._toggle_sort_dir
+        )
+        self._sort_dir_btn.pack(side=tk.LEFT)
 
-        # Main split pane
-        self._paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
-        self._paned.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 4))
+        ttk.Label(sort_row, textvariable=self._match_var, style="Muted.TLabel").pack(
+            side=tk.LEFT, padx=(8, 0)
+        )
 
-        # Left pane: Treeview + pagination bar
-        left_frame = ttk.Frame(self._paned)
-        self._paned.add(left_frame, weight=3)
+        ttk.Button(
+            sort_row, text="Collapse", style="Small.TButton", command=self._collapse_all
+        ).pack(side=tk.RIGHT)
+        ttk.Button(
+            sort_row, text="Expand", style="Small.TButton", command=self._expand_all_capped
+        ).pack(side=tk.RIGHT, padx=(0, 3))
 
-        tree_container = ttk.Frame(left_frame)
-        tree_container.pack(fill=tk.BOTH, expand=True)
+        # Vertical PanedWindow: Tree on top, Inspector/Editor on bottom
+        self._vpaned = ttk.PanedWindow(self, orient=tk.VERTICAL)
+        self._vpaned.pack(fill=tk.BOTH, expand=True, padx=6, pady=(0, 2))
+
+        tree_wrap = ttk.Frame(self._vpaned)
+        self._vpaned.add(tree_wrap, weight=3)
 
         self._tree = ttk.Treeview(
-            tree_container,
+            tree_wrap,
             columns=("type", "value"),
             show="tree headings",
             selectmode="browse",
@@ -323,22 +382,20 @@ class DictViewerApp:
         self._tree.heading("#0", text="Key / Index", anchor=tk.W)
         self._tree.heading("type", text="Type", anchor=tk.W)
         self._tree.heading("value", text="Value / Summary", anchor=tk.W)
+        self._tree.column("#0", width=180, minwidth=95, stretch=False)
+        self._tree.column("type", width=66, minwidth=50, stretch=False)
+        self._tree.column("value", width=260, minwidth=120, stretch=True)
 
-        self._tree.column("#0", width=210, minwidth=110, stretch=False)
-        self._tree.column("type", width=72, minwidth=56, stretch=False)
-        self._tree.column("value", width=360, minwidth=160, stretch=True)
-
-        y_scroll = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self._tree.yview)
-        x_scroll = ttk.Scrollbar(tree_container, orient=tk.HORIZONTAL, command=self._tree.xview)
+        y_scroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self._tree.yview)
+        x_scroll = ttk.Scrollbar(tree_wrap, orient=tk.HORIZONTAL, command=self._tree.xview)
         self._tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
 
-        tree_container.rowconfigure(0, weight=1)
-        tree_container.columnconfigure(0, weight=1)
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
         self._tree.grid(row=0, column=0, sticky="nsew")
         y_scroll.grid(row=0, column=1, sticky="ns")
         x_scroll.grid(row=1, column=0, sticky="ew")
 
-        # Type tags for gentle syntax coloring
         self._tree.tag_configure("odd", background="#f9fafb")
         self._tree.tag_configure("even", background="#ffffff")
         self._tree.tag_configure("type_dict", foreground="#1f2937")
@@ -350,159 +407,115 @@ class DictViewerApp:
 
         self._tree.bind("<<TreeviewOpen>>", self._on_tree_open)
         self._tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        self._tree.bind("<FocusIn>", lambda _e: self._notify_focus())
+        self._tree.bind("<Button-1>", lambda _e: self._notify_focus(), add="+")
         self._tree.bind("<Button-3>", self._on_right_click)
         self._tree.bind("<Button-2>", self._on_right_click)
+        self._tree.bind("<Control-c>", lambda _e: self.copy_value())
+        self._tree.bind("<Control-C>", lambda _e: self.copy_value())
 
-        # Pagination bar under the tree (shown when multiple records exist)
-        self._pager_frame = ttk.Frame(left_frame, padding=(2, 5, 2, 2))
-        self._pager_frame.pack(fill=tk.X, side=tk.BOTTOM)
+        # Pagination bar (placed directly below the tree container inside bottom chrome)
+        self._pager = ttk.Frame(self, padding=(6, 2))
+        self._pager.pack(fill=tk.X)
 
         self._first_btn = ttk.Button(
-            self._pager_frame, text="«", width=3, command=lambda: self._go_to_page(0)
+            self._pager, text="«", width=2, style="Small.TButton", command=lambda: self._go_to_page(0)
         )
-        self._first_btn.pack(side=tk.LEFT, padx=(0, 2))
+        self._first_btn.pack(side=tk.LEFT, padx=(0, 1))
         self._prev_btn = ttk.Button(
-            self._pager_frame, text="‹", width=3, command=lambda: self._go_to_page(self._page_index - 1)
+            self._pager,
+            text="‹",
+            width=2,
+            style="Small.TButton",
+            command=lambda: self._go_to_page(self._page_index - 1),
         )
-        self._prev_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._prev_btn.pack(side=tk.LEFT, padx=(0, 4))
 
-        ttk.Label(self._pager_frame, text="Page").pack(side=tk.LEFT)
-        self._page_entry = ttk.Entry(self._pager_frame, textvariable=self._page_entry_var, width=6, justify=tk.RIGHT)
-        self._page_entry.pack(side=tk.LEFT, padx=4)
+        ttk.Label(self._pager, text="Page").pack(side=tk.LEFT)
+        self._page_entry = ttk.Entry(
+            self._pager, textvariable=self._page_entry_var, width=5, justify=tk.RIGHT
+        )
+        self._page_entry.pack(side=tk.LEFT, padx=3)
         self._page_entry.bind("<Return>", lambda _e: self._jump_to_entered_page())
-        ttk.Label(self._pager_frame, textvariable=self._page_total_var).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(self._pager, textvariable=self._page_total_var).pack(side=tk.LEFT, padx=(0, 4))
 
         self._next_btn = ttk.Button(
-            self._pager_frame, text="›", width=3, command=lambda: self._go_to_page(self._page_index + 1)
+            self._pager,
+            text="›",
+            width=2,
+            style="Small.TButton",
+            command=lambda: self._go_to_page(self._page_index + 1),
         )
-        self._next_btn.pack(side=tk.LEFT, padx=(0, 2))
+        self._next_btn.pack(side=tk.LEFT, padx=(0, 1))
         self._last_btn = ttk.Button(
-            self._pager_frame,
+            self._pager,
             text="»",
-            width=3,
+            width=2,
+            style="Small.TButton",
             command=lambda: self._go_to_page(self._total_pages() - 1),
         )
-        self._last_btn.pack(side=tk.LEFT, padx=(0, 12))
+        self._last_btn.pack(side=tk.LEFT, padx=(0, 8))
 
-        ttk.Label(self._pager_frame, text="Rows/page:").pack(side=tk.LEFT)
         page_size_combo = ttk.Combobox(
-            self._pager_frame,
+            self._pager,
             textvariable=self._page_size_var,
             values=_PAGE_SIZES,
             state="readonly",
-            width=6,
+            width=5,
         )
-        page_size_combo.pack(side=tk.LEFT, padx=(4, 8))
+        page_size_combo.pack(side=tk.LEFT)
         page_size_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_page_size_change())
+        ttk.Label(self._pager, text="/pg", style="Muted.TLabel").pack(side=tk.LEFT, padx=(2, 0))
 
-        ttk.Button(
-            self._pager_frame, text="Collapse All", style="Toolbar.TButton", command=self._collapse_all
-        ).pack(side=tk.RIGHT)
-        ttk.Button(
-            self._pager_frame, text="Expand All", style="Toolbar.TButton", command=self._expand_all_capped
-        ).pack(side=tk.RIGHT, padx=(0, 4))
-
-        # Right pane: Detail Inspector
-        right_frame = ttk.Frame(self._paned, style="Surface.TFrame")
-        self._paned.add(right_frame, weight=2)
-
-        header_frame = ttk.Frame(right_frame, style="Surface.TFrame", padding=(10, 8, 10, 6))
-        header_frame.pack(fill=tk.X)
-
-        path_row = ttk.Frame(header_frame, style="Surface.TFrame")
-        path_row.pack(fill=tk.X)
-        ttk.Label(path_row, textvariable=self._path_var, style="Path.TLabel").pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
-        ttk.Button(path_row, text="Copy Path", style="Toolbar.TButton", command=self._copy_path).pack(
-            side=tk.RIGHT
+        self._progress = ttk.Progressbar(self._pager, mode="determinate", length=90, maximum=100)
+        ttk.Label(self._pager, textvariable=self._info_var, style="Muted.TLabel").pack(
+            side=tk.RIGHT, padx=(6, 0)
         )
 
-        controls_row = ttk.Frame(header_frame, style="Surface.TFrame", padding=(0, 6, 0, 0))
-        controls_row.pack(fill=tk.X)
-        ttk.Label(controls_row, textvariable=self._meta_var, style="Meta.TLabel").pack(side=tk.LEFT)
+        # Bottom detail/editor slot added inside self._vpaned
+        bottom_panel = ttk.Frame(self._vpaned, style="Surface.TFrame")
+        self._vpaned.add(bottom_panel, weight=2)
+        self._build_bottom_panel(bottom_panel)
 
-        for label, mode in (("Compact", "compact"), ("JSON", "json"), ("Python", "python")):
-            rb = ttk.Radiobutton(
-                controls_row,
-                text=label,
-                value=mode,
-                variable=self._detail_mode_var,
-                command=self._refresh_detail,
-            )
-            rb.pack(side=tk.RIGHT, padx=(6, 0))
-
-        ttk.Separator(right_frame, orient=tk.HORIZONTAL).pack(fill=tk.X)
-
-        text_frame = ttk.Frame(right_frame, style="Surface.TFrame")
-        text_frame.pack(fill=tk.BOTH, expand=True)
-
-        self._detail_text = tk.Text(
-            text_frame,
-            wrap=tk.WORD,
-            font=self._mono_font,
-            bg="#ffffff",
-            fg="#111827",
-            relief=tk.FLAT,
-            borderwidth=0,
-            padx=10,
-            pady=8,
-            undo=False,
-            state=tk.DISABLED,
-        )
-        dy_scroll = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self._detail_text.yview)
-        dx_scroll = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL, command=self._detail_text.xview)
-        self._detail_text.configure(yscrollcommand=dy_scroll.set, xscrollcommand=dx_scroll.set)
-
-        text_frame.rowconfigure(0, weight=1)
-        text_frame.columnconfigure(0, weight=1)
-        self._detail_text.grid(row=0, column=0, sticky="nsew")
-        dy_scroll.grid(row=0, column=1, sticky="ns")
-        dx_scroll.grid(row=1, column=0, sticky="ew")
-
-        # Context menu for tree items
-        self._context_menu = tk.Menu(self.root, tearoff=False)
-        self._context_menu.add_command(label="Copy Value", command=self._copy_value)
-        self._context_menu.add_command(label="Copy Key", command=self._copy_key)
-        self._context_menu.add_command(label="Copy Path", command=self._copy_path)
-        self._context_menu.add_separator()
-        self._context_menu.add_command(label="Copy as Python", command=lambda: self._copy_formatted("python"))
-        self._context_menu.add_command(label="Copy as JSON", command=lambda: self._copy_formatted("json"))
-        self._context_menu.add_separator()
-        self._context_menu.add_command(label="Expand Subtree", command=self._expand_selected_subtree)
-        self._context_menu.add_command(label="Collapse Subtree", command=self._collapse_selected_subtree)
-
-        # Status bar
-        status_bar = ttk.Frame(self.root, style="Status.TFrame", padding=(10, 4))
-        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
-
-        ttk.Label(status_bar, textvariable=self._status_var, style="Status.TLabel").pack(
-            side=tk.LEFT, fill=tk.X, expand=True
-        )
-        self._progress = ttk.Progressbar(status_bar, mode="determinate", length=160, maximum=100)
-        self._progress.pack(side=tk.RIGHT, padx=(8, 0))
-        self._progress.pack_forget()
+        # Context menu
+        self._context_menu = tk.Menu(self, tearoff=False)
+        self._build_context_menu(self._context_menu)
 
         self._update_pager_controls()
 
-    def _bind_shortcuts(self) -> None:
-        self.root.bind("<Control-o>", lambda _e: self._prompt_open())
-        self.root.bind("<Control-O>", lambda _e: self._prompt_open())
-        self.root.bind("<Control-r>", lambda _e: self.reload_current())
-        self.root.bind("<F5>", lambda _e: self.reload_current())
-        self.root.bind("<Control-f>", lambda _e: self._focus_search())
-        self.root.bind("<Control-F>", lambda _e: self._focus_search())
-        self._tree.bind("<Control-c>", lambda _e: self._copy_value())
-        self._tree.bind("<Control-C>", lambda _e: self._copy_value())
+    def _build_header_buttons(self, container: ttk.Frame) -> None:
+        raise NotImplementedError
+
+    def _build_bottom_panel(self, container: ttk.Frame) -> None:
+        raise NotImplementedError
+
+    def _build_context_menu(self, menu: tk.Menu) -> None:
+        menu.add_command(label="Copy Value", command=self.copy_value)
+        menu.add_command(label="Copy Key", command=self.copy_key)
+        menu.add_command(label="Copy Path", command=self.copy_path)
+        menu.add_separator()
+        menu.add_command(label="Copy as Python", command=lambda: self.copy_formatted("python"))
+        menu.add_command(label="Copy as JSON", command=lambda: self.copy_formatted("json"))
+        menu.add_separator()
+        menu.add_command(label="Expand Subtree", command=self._expand_selected_subtree)
+        menu.add_command(label="Collapse Subtree", command=self._collapse_selected_subtree)
+
+    def _notify_focus(self) -> None:
+        if self._on_focus_cb:
+            self._on_focus_cb(self)
+
+    def _set_app_status(self, msg: str) -> None:
+        if self._on_status_cb:
+            self._on_status_cb(msg)
 
     # ------------------------------------------------------------------
-    # Data Loading (Async for files)
+    # Data Loading (Async)
     # ------------------------------------------------------------------
-    def _prompt_open(self) -> None:
+    def prompt_import(self) -> None:
         initial_dir = os.path.dirname(self._source_path) if self._source_path else os.getcwd()
         path = filedialog.askopenfilename(
-            parent=self.root,
-            title="Open dictionary file",
+            parent=self.winfo_toplevel(),
+            title=f"Import into {self.pane_title}",
             initialdir=initial_dir,
             filetypes=[
                 ("Data files", "*.txt *.json *.jsonl *.ndjson *.py *.dict *.log"),
@@ -514,27 +527,25 @@ class DictViewerApp:
 
     def open_file(self, path: str) -> None:
         if not os.path.isfile(path):
-            messagebox.showerror("File not found", f"Could not find file:\n{path}", parent=self.root)
+            messagebox.showerror(
+                "File not found", f"Could not find file:\n{path}", parent=self.winfo_toplevel()
+            )
             return
 
         abs_path = os.path.abspath(path)
-        self._cancel_load = True
         self._load_token += 1
         token = self._load_token
-        self._cancel_load = False
         self._loading = True
-
-        self._status_var.set(f"Loading {os.path.basename(abs_path)}...")
-        self._progress.configure(value=0, mode="determinate")
-        self._progress.pack(side=tk.RIGHT, padx=(8, 0))
+        self._info_var.set("Loading...")
+        self._progress.configure(value=0)
+        self._progress.pack(side=tk.RIGHT, padx=(6, 0))
 
         def worker() -> None:
             t0 = time.perf_counter()
 
             def on_progress(done: int, total: int) -> None:
                 if total > 0:
-                    pct = min(99.0, (done / total) * 100.0)
-                    self._load_queue.put(("progress", (token, pct)))
+                    self._load_queue.put(("progress", (token, min(99.0, (done / total) * 100.0))))
 
             try:
                 result = load_file(
@@ -554,17 +565,16 @@ class DictViewerApp:
             self.open_file(self._source_path)
 
     def load_data(self, data: Any, source_name: str = "<memory>") -> None:
-        """Load an in-memory dictionary or list of dictionaries into the viewer."""
         if isinstance(data, list):
             result = LoadResult(
-                records=data,
+                records=copy.deepcopy(data),
                 source_name=source_name,
                 is_single_document=False,
                 format_detected="python-list",
             )
         else:
             result = LoadResult(
-                records=[data],
+                records=[copy.deepcopy(data)],
                 source_name=source_name,
                 is_single_document=True,
                 format_detected="python-object",
@@ -590,15 +600,16 @@ class DictViewerApp:
                     if token == self._load_token:
                         self._loading = False
                         self._progress.pack_forget()
-                        self._status_var.set(f"Failed to load {os.path.basename(path)}")
+                        self._info_var.set("Load failed")
                         messagebox.showerror(
                             "Load error",
                             f"Failed to load {path}:\n\n{exc}",
-                            parent=self.root,
+                            parent=self.winfo_toplevel(),
                         )
         except queue.Empty:
             pass
-        self.root.after(40, self._poll_load_queue)
+        if self.winfo_exists():
+            self.after(40, self._poll_load_queue)
 
     def _apply_load_result(self, result: LoadResult, elapsed_ms: float) -> None:
         self._records = result.records
@@ -609,10 +620,14 @@ class DictViewerApp:
         self._parse_errors = result.errors
         self._last_parse_ms = elapsed_ms
 
-        if result.source_path:
-            self._add_recent_file(result.source_path)
+        self._refresh_discovered_paths()
+        self._on_after_load()
+        self._apply_filter_and_sort(reset_page=True)
 
-        # Populate discovered dot-paths for filter & sort dropdowns
+    def _on_after_load(self) -> None:
+        pass
+
+    def _refresh_discovered_paths(self) -> None:
         if self._is_single_document and self._records:
             root_obj = self._records[0]
             paths = discover_paths([root_obj]) if isinstance(root_obj, dict) else []
@@ -628,22 +643,19 @@ class DictViewerApp:
         if self._sort_field_var.get() not in ([_ORIGINAL_ORDER] + paths):
             self._sort_field_var.set(_ORIGINAL_ORDER)
 
-        self.root.title(f"{self.base_title} — {result.source_name}")
-        self._apply_filter_and_sort(reset_page=True)
-
     # ------------------------------------------------------------------
     # Filtering, Sorting & Pagination
     # ------------------------------------------------------------------
     def _schedule_filter(self) -> None:
         if self._filter_after_id is not None:
-            self.root.after_cancel(self._filter_after_id)
-        self._filter_after_id = self.root.after(
+            self.after_cancel(self._filter_after_id)
+        self._filter_after_id = self.after(
             220, lambda: self._apply_filter_and_sort(reset_page=True)
         )
 
     def _clear_search(self) -> None:
         if self._filter_after_id is not None:
-            self.root.after_cancel(self._filter_after_id)
+            self.after_cancel(self._filter_after_id)
             self._filter_after_id = None
         self._search_var.set("")
         self._key_filter_var.set(_ALL_KEYS)
@@ -657,7 +669,7 @@ class DictViewerApp:
 
     def _apply_filter_and_sort(self, reset_page: bool = False) -> None:
         if self._filter_after_id is not None:
-            self.root.after_cancel(self._filter_after_id)
+            self.after_cancel(self._filter_after_id)
             self._filter_after_id = None
 
         query = self._search_var.get().strip()
@@ -671,7 +683,7 @@ class DictViewerApp:
             self._filtered_indices = [0] if self._records else []
             self._page_index = 0
             self._render_single_document(query, case_sensitive)
-            self._update_status(query)
+            self._update_info(query)
             self._update_pager_controls()
             return
 
@@ -697,7 +709,7 @@ class DictViewerApp:
             self._page_index = max(0, min(self._page_index, self._total_pages() - 1))
 
         self._render_page()
-        self._update_status(query)
+        self._update_info(query)
         self._update_pager_controls()
 
     def _page_size(self) -> int:
@@ -720,7 +732,7 @@ class DictViewerApp:
             self._page_index = target
             self._render_page()
             self._update_pager_controls()
-            self._update_status(self._search_var.get().strip())
+            self._update_info(self._search_var.get().strip())
 
     def _jump_to_entered_page(self) -> None:
         try:
@@ -735,20 +747,42 @@ class DictViewerApp:
         if not self._is_single_document:
             self._render_page()
             self._update_pager_controls()
-            self._update_status(self._search_var.get().strip())
+            self._update_info(self._search_var.get().strip())
 
     def _update_pager_controls(self) -> None:
         total = self._total_pages()
         cur = self._page_index + 1
         self._page_entry_var.set(str(cur))
         self._page_total_var.set(f"/ {total:,}")
-
         multi = not self._is_single_document and total > 1
         self._first_btn.configure(state=tk.NORMAL if (multi and cur > 1) else tk.DISABLED)
         self._prev_btn.configure(state=tk.NORMAL if (multi and cur > 1) else tk.DISABLED)
         self._next_btn.configure(state=tk.NORMAL if (multi and cur < total) else tk.DISABLED)
         self._last_btn.configure(state=tk.NORMAL if (multi and cur < total) else tk.DISABLED)
         self._page_entry.configure(state=tk.NORMAL if multi else tk.DISABLED)
+
+    def _update_info(self, query: str) -> None:
+        total = len(self._records)
+        filtered = len(self._filtered_indices)
+        parts = []
+        if self._source_name:
+            parts.append(self._source_name)
+        if self._is_single_document:
+            doc = self._records[0] if self._records else None
+            if isinstance(doc, dict):
+                parts.append(f"{len(doc)} keys")
+            else:
+                parts.append("1 doc")
+        else:
+            if query:
+                parts.append(f"{filtered:,}/{total:,}")
+                self._match_var.set(f"{filtered:,} match(es)")
+            else:
+                parts.append(f"{total:,} recs")
+                self._match_var.set("")
+        if self._parse_errors:
+            parts.append(f"⚠ {len(self._parse_errors)}")
+        self._info_var.set(" · ".join(parts) if parts else "Empty")
 
     # ------------------------------------------------------------------
     # Treeview Rendering (Lazy Expansion)
@@ -757,7 +791,8 @@ class DictViewerApp:
         self._tree.delete(*self._tree.get_children())
         self._nodes.clear()
         self._selected_meta = None
-        self._clear_detail()
+        self._selected_item_id = None
+        self._on_selection_changed(None)
 
     def _tag_for_value(self, value: Any, row_idx: int) -> Tuple[str, str]:
         stripe = "even" if row_idx % 2 == 0 else "odd"
@@ -783,16 +818,15 @@ class DictViewerApp:
         value: Any,
         row_idx: int,
         is_record_root: bool = False,
+        parent_container: Any = None,
+        entry_key: Any = None,
     ) -> str:
-        tname = type_name(value)
-        summary = summarize_value(value)
-        tags = self._tag_for_value(value, row_idx)
         item_id = self._tree.insert(
             parent_id,
             tk.END,
             text=key_label,
-            values=(tname, summary),
-            tags=tags,
+            values=(type_name(value), summarize_value(value)),
+            tags=self._tag_for_value(value, row_idx),
             open=False,
         )
         expandable = is_expandable(value)
@@ -802,6 +836,9 @@ class DictViewerApp:
             value=value,
             loaded=not expandable,
             is_record_root=is_record_root,
+            parent_container=parent_container,
+            entry_key=entry_key,
+            parent_item_id=parent_id,
         )
         if expandable:
             self._tree.insert(item_id, tk.END, text="Loading...", tags=(_PLACEHOLDER_TAG,))
@@ -813,20 +850,57 @@ class DictViewerApp:
             return
         doc = self._records[0]
         matched = 0
-        if is_expandable(doc):
-            for idx, (label, val) in enumerate(iter_children(doc)):
+        if isinstance(doc, dict):
+            for idx, (k, val) in enumerate(doc.items()):
+                label = str(k)
                 if query:
                     needle = query if case_sensitive else query.lower()
                     lbl_cmp = label if case_sensitive else label.lower()
-                    if needle not in lbl_cmp and not matches_query(val, query, case_sensitive=case_sensitive):
+                    if needle not in lbl_cmp and not matches_query(
+                        val, query, case_sensitive=case_sensitive
+                    ):
                         continue
-                self._insert_node("", label, format_path_segment("", label), val, idx, is_record_root=True)
+                self._insert_node(
+                    "",
+                    label,
+                    format_path_segment("", label),
+                    val,
+                    idx,
+                    is_record_root=True,
+                    parent_container=doc,
+                    entry_key=k,
+                )
+                matched += 1
+        elif isinstance(doc, (list, tuple)):
+            for idx, val in enumerate(doc):
+                label = f"[{idx}]"
+                if query and not matches_query(val, query, case_sensitive=case_sensitive):
+                    continue
+                self._insert_node(
+                    "",
+                    label,
+                    label,
+                    val,
+                    idx,
+                    is_record_root=True,
+                    parent_container=doc,
+                    entry_key=idx,
+                )
                 matched += 1
         else:
-            self._insert_node("", "root", "root", doc, 0, is_record_root=True)
+            self._insert_node(
+                "",
+                "root",
+                "root",
+                doc,
+                0,
+                is_record_root=True,
+                parent_container=self._records,
+                entry_key=0,
+            )
             matched = 1
 
-        self._match_var.set(f"{matched:,} top-level item(s)" if query else "")
+        self._match_var.set(f"{matched:,} item(s)" if query else "")
         children = self._tree.get_children()
         if children:
             self._tree.selection_set(children[0])
@@ -846,7 +920,16 @@ class DictViewerApp:
         for row_idx, orig_idx in enumerate(page_slice):
             rec = self._records[orig_idx]
             label = f"[{orig_idx}]"
-            self._insert_node("", label, label, rec, row_idx, is_record_root=True)
+            self._insert_node(
+                "",
+                label,
+                label,
+                rec,
+                row_idx,
+                is_record_root=True,
+                parent_container=self._records,
+                entry_key=orig_idx,
+            )
 
         children = self._tree.get_children()
         if children:
@@ -860,10 +943,81 @@ class DictViewerApp:
         for child_id in self._tree.get_children(item_id):
             if _PLACEHOLDER_TAG in self._tree.item(child_id, "tags"):
                 self._tree.delete(child_id)
-        for row_idx, (label, val) in enumerate(iter_children(meta.value)):
-            child_path = format_path_segment(meta.path, label)
-            self._insert_node(item_id, label, child_path, val, row_idx)
+
+        val = meta.value
+        if isinstance(val, dict):
+            for row_idx, (k, child_val) in enumerate(val.items()):
+                label = str(k)
+                self._insert_node(
+                    item_id,
+                    label,
+                    format_path_segment(meta.path, label),
+                    child_val,
+                    row_idx,
+                    parent_container=val,
+                    entry_key=k,
+                )
+        elif isinstance(val, (list, tuple)):
+            for row_idx, child_val in enumerate(val):
+                label = f"[{row_idx}]"
+                self._insert_node(
+                    item_id,
+                    label,
+                    format_path_segment(meta.path, label),
+                    child_val,
+                    row_idx,
+                    parent_container=val,
+                    entry_key=row_idx,
+                )
+        else:
+            for row_idx, (label, child_val) in enumerate(iter_children(val)):
+                self._insert_node(
+                    item_id,
+                    label,
+                    format_path_segment(meta.path, label),
+                    child_val,
+                    row_idx,
+                    parent_container=val,
+                    entry_key=None,
+                )
         meta.loaded = True
+
+    def _reload_node_children(self, item_id: str) -> None:
+        """Drop and rebuild a tree node's displayed children from its current Python value."""
+        meta = self._nodes.get(item_id)
+        if not meta:
+            return
+        for child_id in list(self._tree.get_children(item_id)):
+            self._forget_subtree(child_id)
+            self._tree.delete(child_id)
+        if is_expandable(meta.value):
+            meta.loaded = False
+            if self._tree.item(item_id, "open"):
+                self._ensure_children_loaded(item_id)
+            else:
+                self._tree.insert(item_id, tk.END, text="Loading...", tags=(_PLACEHOLDER_TAG,))
+        else:
+            meta.loaded = True
+
+    def _forget_subtree(self, item_id: str) -> None:
+        for child_id in self._tree.get_children(item_id):
+            self._forget_subtree(child_id)
+        self._nodes.pop(item_id, None)
+
+    def _refresh_row_and_ancestors(self, item_id: str) -> None:
+        cur_id = item_id
+        while cur_id:
+            meta = self._nodes.get(cur_id)
+            if not meta:
+                break
+            row_idx = self._tree.index(cur_id)
+            self._tree.item(
+                cur_id,
+                text=meta.key_label,
+                values=(type_name(meta.value), summarize_value(meta.value)),
+                tags=self._tag_for_value(meta.value, row_idx),
+            )
+            cur_id = meta.parent_item_id
 
     def _on_tree_open(self, _event: tk.Event) -> None:
         item_id = self._tree.focus()
@@ -871,16 +1025,22 @@ class DictViewerApp:
             self._ensure_children_loaded(item_id)
 
     def _on_tree_select(self, _event: tk.Event) -> None:
-        selection = self._tree.selection()
-        if not selection:
+        sel = self._tree.selection()
+        if not sel:
+            self._selected_item_id = None
             self._selected_meta = None
-            self._clear_detail()
+            self._on_selection_changed(None)
             return
-        meta = self._nodes.get(selection[0])
+        item_id = sel[0]
+        meta = self._nodes.get(item_id)
         if not meta:
             return
+        self._selected_item_id = item_id
         self._selected_meta = meta
-        self._refresh_detail()
+        self._on_selection_changed(meta)
+
+    def _on_selection_changed(self, meta: Optional[_NodeMeta]) -> None:
+        raise NotImplementedError
 
     def _expand_all_capped(self) -> None:
         count = 0
@@ -900,8 +1060,8 @@ class DictViewerApp:
             for child in reversed(self._tree.get_children(item_id)):
                 stack.append(child)
         if truncated:
-            self._status_var.set(
-                f"Expanded first {_MAX_EXPAND_NODES:,} nodes (capped to keep UI responsive)."
+            self._set_app_status(
+                f"{self.pane_title}: expanded first {_MAX_EXPAND_NODES:,} nodes (capped)."
             )
 
     def _collapse_all(self) -> None:
@@ -943,70 +1103,10 @@ class DictViewerApp:
         _close(sel[0])
 
     # ------------------------------------------------------------------
-    # Detail Inspector
+    # Clipboard & Context Menu
     # ------------------------------------------------------------------
-    def _clear_detail(self) -> None:
-        self._path_var.set("")
-        self._meta_var.set("No selection")
-        self._detail_text.configure(state=tk.NORMAL)
-        self._detail_text.delete("1.0", tk.END)
-        self._detail_text.configure(state=tk.DISABLED)
-
-    def _refresh_detail(self) -> None:
-        meta = self._selected_meta
-        if not meta:
-            self._clear_detail()
-            return
-        val = meta.value
-        tname = type_name(val)
-        if isinstance(val, (dict, list, tuple, set, frozenset, str)):
-            meta_text = f"Type: {tname}   |   Length: {len(val):,}"
-        else:
-            meta_text = f"Type: {tname}"
-        self._path_var.set(meta.path)
-        self._meta_var.set(meta_text)
-
-        formatted = format_value(val, mode=self._detail_mode_var.get())
-        self._detail_text.configure(state=tk.NORMAL)
-        self._detail_text.delete("1.0", tk.END)
-        self._detail_text.insert("1.0", formatted)
-        self._detail_text.configure(state=tk.DISABLED)
-
-    def _apply_wrap(self) -> None:
-        self._detail_text.configure(wrap=tk.WORD if self._wrap_var.get() else tk.NONE)
-
-    # ------------------------------------------------------------------
-    # Status, Clipboard, Context Menu & Export
-    # ------------------------------------------------------------------
-    def _update_status(self, query: str) -> None:
-        total = len(self._records)
-        filtered = len(self._filtered_indices)
-        parts = []
-        if self._source_name:
-            parts.append(self._source_name)
-        if self._format_detected:
-            parts.append(f"[{self._format_detected}]")
-        if self._is_single_document:
-            parts.append("1 document")
-        else:
-            if query:
-                parts.append(f"{filtered:,} / {total:,} records match")
-                self._match_var.set(f"{filtered:,} match(es)")
-            else:
-                parts.append(f"{total:,} record(s)")
-                self._match_var.set("")
-            if total > 0 and filtered > 0:
-                ps = self._page_size()
-                start = self._page_index * ps + 1
-                end = min(start + ps - 1, filtered)
-                parts.append(f"showing {start:,}-{end:,}")
-        if self._last_parse_ms is not None and self._source_path:
-            parts.append(f"loaded in {self._last_parse_ms / 1000:.2f}s")
-        if self._parse_errors:
-            parts.append(f"{len(self._parse_errors):,} parse warning(s)")
-        self._status_var.set("  |  ".join(parts) if parts else "Ready")
-
     def _on_right_click(self, event: tk.Event) -> None:
+        self._notify_focus()
         row_id = self._tree.identify_row(event.y)
         if row_id:
             self._tree.selection_set(row_id)
@@ -1014,67 +1114,46 @@ class DictViewerApp:
             self._context_menu.tk_popup(event.x_root, event.y_root)
 
     def _copy_to_clipboard(self, text: str) -> None:
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.root.update_idletasks()
+        top = self.winfo_toplevel()
+        top.clipboard_clear()
+        top.clipboard_append(text)
+        top.update_idletasks()
 
-    def _copy_key(self) -> None:
+    def copy_key(self) -> None:
         if self._selected_meta:
             self._copy_to_clipboard(self._selected_meta.key_label)
 
-    def _copy_path(self) -> None:
+    def copy_path(self) -> None:
         if self._selected_meta:
             self._copy_to_clipboard(self._selected_meta.path)
 
-    def _copy_value(self) -> None:
+    def copy_value(self) -> None:
         if self._selected_meta:
             val = self._selected_meta.value
             self._copy_to_clipboard(val if isinstance(val, str) else repr(val))
 
-    def _copy_formatted(self, mode: str) -> None:
+    def copy_formatted(self, mode: str) -> None:
         if self._selected_meta:
             self._copy_to_clipboard(format_value(self._selected_meta.value, mode=mode))
 
-    def _focus_search(self) -> None:
+    def focus_search(self) -> None:
         self._search_entry.focus_set()
         self._search_entry.selection_range(0, tk.END)
 
-    def _export_filtered_json(self) -> None:
-        if not self._records:
-            messagebox.showinfo("Nothing to export", "Load data before exporting.", parent=self.root)
-            return
-        save_path = filedialog.asksaveasfilename(
-            parent=self.root,
-            title="Export filtered records as JSON",
-            defaultextension=".json",
-            filetypes=[("JSON files", "*.json"), ("JSON Lines", "*.jsonl"), ("All files", "*.*")],
-        )
-        if not save_path:
-            return
-        try:
-            if self._is_single_document:
-                payload = self._records[0]
-                with open(save_path, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, indent=2, ensure_ascii=False, default=str)
-            elif save_path.lower().endswith(".jsonl"):
-                with open(save_path, "w", encoding="utf-8") as fh:
-                    for idx in self._filtered_indices:
-                        fh.write(json.dumps(self._records[idx], ensure_ascii=False, default=str) + "\n")
-            else:
-                items = [self._records[idx] for idx in self._filtered_indices]
-                with open(save_path, "w", encoding="utf-8") as fh:
-                    json.dump(items, fh, indent=2, ensure_ascii=False, default=str)
-            self._status_var.set(f"Exported to {os.path.basename(save_path)}")
-        except Exception as exc:
-            messagebox.showerror("Export failed", str(exc), parent=self.root)
+    def set_wrap(self, enabled: bool) -> None:
+        self._wrap_enabled = enabled
 
-    def _show_parse_warnings(self) -> None:
+    def show_parse_warnings(self) -> None:
         if not self._parse_errors:
-            messagebox.showinfo("Parse Warnings", "No parse warnings for the current file.", parent=self.root)
+            messagebox.showinfo(
+                "Parse Warnings",
+                f"No parse warnings in {self.pane_title}.",
+                parent=self.winfo_toplevel(),
+            )
             return
-        win = tk.Toplevel(self.root)
-        win.title(f"Parse Warnings ({len(self._parse_errors)})")
-        win.geometry("680x360")
+        win = tk.Toplevel(self.winfo_toplevel())
+        win.title(f"{self.pane_title} — Parse Warnings ({len(self._parse_errors)})")
+        win.geometry("660x340")
         txt = tk.Text(win, wrap=tk.NONE, font=self._mono_font)
         ys = ttk.Scrollbar(win, orient=tk.VERTICAL, command=txt.yview)
         xs = ttk.Scrollbar(win, orient=tk.HORIZONTAL, command=txt.xview)
@@ -1090,23 +1169,899 @@ class DictViewerApp:
             txt.insert(tk.END, f"... and {len(self._parse_errors) - 500} more.\n")
         txt.configure(state=tk.DISABLED)
 
-    def _add_recent_file(self, path: str) -> None:
-        if path in self._recent_files:
-            self._recent_files.remove(path)
-        self._recent_files.insert(0, path)
-        del self._recent_files[_MAX_RECENT:]
-        self._refresh_recent_menu()
 
-    def _refresh_recent_menu(self) -> None:
-        self._recent_menu.delete(0, tk.END)
-        if not self._recent_files:
-            self._recent_menu.add_command(label="(empty)", state=tk.DISABLED)
+class ReferencePane(DictPane):
+    """Left pane: strictly read-only reference dictionary viewer with its own Import button."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        mono_font: Tuple[str, ...],
+        on_copy_to_editor: Optional[Callable[[Any, bool, str], None]] = None,
+        on_focus_cb: Optional[Callable[[DictPane], None]] = None,
+        on_status_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._on_copy_to_editor = on_copy_to_editor
+        self._detail_mode_var = tk.StringVar(value="python")
+        super().__init__(
+            parent,
+            pane_title="Reference",
+            mono_font=mono_font,
+            read_only=True,
+            on_focus_cb=on_focus_cb,
+            on_status_cb=on_status_cb,
+        )
+
+    def _build_header_buttons(self, container: ttk.Frame) -> None:
+        ttk.Button(
+            container, text="Import...", style="Small.TButton", command=self.prompt_import
+        ).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(
+            container, text="Reload", style="Small.TButton", command=self.reload_current
+        ).pack(side=tk.LEFT, padx=(0, 3))
+        if self._on_copy_to_editor:
+            ttk.Button(
+                container,
+                text="Copy All →",
+                style="Small.TButton",
+                command=self.send_all_to_editor,
+            ).pack(side=tk.LEFT)
+
+    def _build_bottom_panel(self, container: ttk.Frame) -> None:
+        top = ttk.Frame(container, style="Surface.TFrame", padding=(8, 6, 8, 4))
+        top.pack(fill=tk.X)
+
+        path_row = ttk.Frame(top, style="Surface.TFrame")
+        path_row.pack(fill=tk.X)
+        ttk.Label(path_row, textvariable=self._path_var, style="Path.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        ttk.Button(path_row, text="Copy Path", style="Small.TButton", command=self.copy_path).pack(
+            side=tk.RIGHT
+        )
+
+        meta_row = ttk.Frame(top, style="Surface.TFrame", padding=(0, 4, 0, 0))
+        meta_row.pack(fill=tk.X)
+        ttk.Label(meta_row, textvariable=self._meta_var, style="Meta.TLabel").pack(side=tk.LEFT)
+
+        for label, mode in (("Compact", "compact"), ("JSON", "json"), ("Python", "python")):
+            ttk.Radiobutton(
+                meta_row,
+                text=label,
+                value=mode,
+                variable=self._detail_mode_var,
+                command=self._refresh_detail,
+            ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        ttk.Separator(container, orient=tk.HORIZONTAL).pack(fill=tk.X)
+
+        text_frame = ttk.Frame(container, style="Surface.TFrame")
+        text_frame.pack(fill=tk.BOTH, expand=True)
+
+        self._detail_text = tk.Text(
+            text_frame,
+            wrap=tk.WORD,
+            font=self._mono_font,
+            bg="#f8fafc",
+            fg="#1e293b",
+            relief=tk.FLAT,
+            borderwidth=0,
+            padx=8,
+            pady=6,
+            undo=False,
+            state=tk.DISABLED,
+        )
+        ys = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self._detail_text.yview)
+        xs = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL, command=self._detail_text.xview)
+        self._detail_text.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+
+        text_frame.rowconfigure(0, weight=1)
+        text_frame.columnconfigure(0, weight=1)
+        self._detail_text.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+
+    def _build_context_menu(self, menu: tk.Menu) -> None:
+        super()._build_context_menu(menu)
+        if self._on_copy_to_editor:
+            menu.add_separator()
+            menu.add_command(label="Send Selected Entry → Editor", command=self.send_selected_to_editor)
+            menu.add_command(label="Copy All → Editor", command=self.send_all_to_editor)
+
+    def _on_selection_changed(self, meta: Optional[_NodeMeta]) -> None:
+        self._refresh_detail()
+
+    def _refresh_detail(self) -> None:
+        meta = self._selected_meta
+        if not meta:
+            self._path_var.set("")
+            self._meta_var.set("No selection (read-only)")
+            self._detail_text.configure(state=tk.NORMAL)
+            self._detail_text.delete("1.0", tk.END)
+            self._detail_text.configure(state=tk.DISABLED)
             return
-        for path in self._recent_files:
-            self._recent_menu.add_command(
-                label=path,
-                command=lambda p=path: self.open_file(p),
+        val = meta.value
+        tname = type_name(val)
+        if isinstance(val, (dict, list, tuple, set, frozenset, str)):
+            self._meta_var.set(f"Type: {tname}  |  Length: {len(val):,}")
+        else:
+            self._meta_var.set(f"Type: {tname}")
+        self._path_var.set(meta.path)
+        formatted = format_value(val, mode=self._detail_mode_var.get())
+        self._detail_text.configure(state=tk.NORMAL)
+        self._detail_text.delete("1.0", tk.END)
+        self._detail_text.insert("1.0", formatted)
+        self._detail_text.configure(state=tk.DISABLED)
+
+    def set_wrap(self, enabled: bool) -> None:
+        super().set_wrap(enabled)
+        self._detail_text.configure(wrap=tk.WORD if enabled else tk.NONE)
+
+    def send_all_to_editor(self) -> None:
+        if not self._on_copy_to_editor or not self._records:
+            return
+        payload = self._records[0] if self._is_single_document else self._records
+        self._on_copy_to_editor(copy.deepcopy(payload), self._is_single_document, self._source_name)
+
+    def send_selected_to_editor(self) -> None:
+        if not self._on_copy_to_editor or not self._selected_meta:
+            return
+        val = copy.deepcopy(self._selected_meta.value)
+        self._on_copy_to_editor(val, not isinstance(val, list), self._selected_meta.path)
+
+
+class EditorPane(DictPane):
+    """Right pane: editable dictionary viewer with inline value/key editing, add/delete, and save."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        mono_font: Tuple[str, ...],
+        on_focus_cb: Optional[Callable[[DictPane], None]] = None,
+        on_status_cb: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self._dirty = False
+        self._key_var = tk.StringVar()
+        self._val_type_var = tk.StringVar(value="auto")
+        self._feedback_var = tk.StringVar(value="")
+        super().__init__(
+            parent,
+            pane_title="Editor",
+            mono_font=mono_font,
+            read_only=False,
+            on_focus_cb=on_focus_cb,
+            on_status_cb=on_status_cb,
+        )
+        self._tree.bind("<Double-1>", self._on_double_click, add="+")
+        # Start with an empty editable dict ready to use
+        self.load_data({}, source_name="untitled")
+
+    @property
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self._dirty = dirty
+        if dirty:
+            self._header_badge_var.set("● UNSAVED")
+            self._title_label.configure(text="Editor *")
+        else:
+            self._header_badge_var.set("EDITABLE")
+            self._title_label.configure(text="Editor")
+
+    def _on_after_load(self) -> None:
+        self._set_dirty(False)
+        self._feedback_var.set("")
+
+    def _build_header_buttons(self, container: ttk.Frame) -> None:
+        ttk.Button(container, text="New", style="Small.TButton", command=self.new_dict).pack(
+            side=tk.LEFT, padx=(0, 3)
+        )
+        ttk.Button(
+            container, text="Import...", style="Small.TButton", command=self.prompt_import
+        ).pack(side=tk.LEFT, padx=(0, 3))
+        ttk.Button(container, text="Save", style="Small.TButton", command=self.save).pack(
+            side=tk.LEFT, padx=(0, 3)
+        )
+        ttk.Button(container, text="Save As...", style="Small.TButton", command=self.save_as).pack(
+            side=tk.LEFT
+        )
+
+    def _build_bottom_panel(self, container: ttk.Frame) -> None:
+        top = ttk.Frame(container, style="Surface.TFrame", padding=(8, 6, 8, 4))
+        top.pack(fill=tk.X)
+
+        path_row = ttk.Frame(top, style="Surface.TFrame")
+        path_row.pack(fill=tk.X)
+        ttk.Label(path_row, textvariable=self._path_var, style="Path.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+        ttk.Label(path_row, textvariable=self._meta_var, style="Meta.TLabel").pack(
+            side=tk.RIGHT, padx=(6, 0)
+        )
+
+        field_row = ttk.Frame(top, style="Surface.TFrame", padding=(0, 5, 0, 0))
+        field_row.pack(fill=tk.X)
+
+        ttk.Label(field_row, text="Key:", style="Surface.TLabel").pack(side=tk.LEFT)
+        self._key_entry = ttk.Entry(field_row, textvariable=self._key_var, font=self._mono_font)
+        self._key_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 8))
+        self._key_entry.bind("<Return>", lambda _e: self.apply_edit())
+
+        ttk.Label(field_row, text="Type:", style="Surface.TLabel").pack(side=tk.LEFT)
+        self._type_combo = ttk.Combobox(
+            field_row,
+            textvariable=self._val_type_var,
+            values=_VALUE_TYPES,
+            state="readonly",
+            width=8,
+        )
+        self._type_combo.pack(side=tk.LEFT, padx=(4, 0))
+
+        ttk.Separator(container, orient=tk.HORIZONTAL).pack(fill=tk.X)
+
+        text_frame = ttk.Frame(container, style="Surface.TFrame")
+        text_frame.pack(fill=tk.BOTH, expand=True)
+
+        self._edit_text = tk.Text(
+            text_frame,
+            wrap=tk.WORD,
+            font=self._mono_font,
+            bg="#ffffff",
+            fg="#111827",
+            relief=tk.FLAT,
+            borderwidth=0,
+            padx=8,
+            pady=6,
+            undo=True,
+        )
+        ys = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=self._edit_text.yview)
+        xs = ttk.Scrollbar(text_frame, orient=tk.HORIZONTAL, command=self._edit_text.xview)
+        self._edit_text.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+
+        text_frame.rowconfigure(0, weight=1)
+        text_frame.columnconfigure(0, weight=1)
+        self._edit_text.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        self._edit_text.bind("<Control-Return>", lambda _e: self._on_ctrl_enter())
+
+        ttk.Separator(container, orient=tk.HORIZONTAL).pack(fill=tk.X)
+
+        actions = ttk.Frame(container, style="Surface.TFrame", padding=(8, 5))
+        actions.pack(fill=tk.X)
+
+        self._apply_btn = ttk.Button(
+            actions, text="Apply", style="Accent.TButton", command=self.apply_edit
+        )
+        self._apply_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self._revert_btn = ttk.Button(
+            actions, text="Revert", style="Small.TButton", command=self.revert_field
+        )
+        self._revert_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self._add_btn = ttk.Button(
+            actions, text="+ Add", style="Small.TButton", command=self.add_entry
+        )
+        self._add_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self._del_btn = ttk.Button(
+            actions, text="Delete", style="Small.TButton", command=self.delete_selected
+        )
+        self._del_btn.pack(side=tk.LEFT)
+
+        self._feedback_label = ttk.Label(
+            actions, textvariable=self._feedback_var, style="Surface.TLabel"
+        )
+        self._feedback_label.pack(side=tk.RIGHT, padx=(8, 0))
+
+    def _build_context_menu(self, menu: tk.Menu) -> None:
+        super()._build_context_menu(menu)
+        menu.add_separator()
+        menu.add_command(label="Add Entry...", command=self.add_entry)
+        menu.add_command(label="Delete Entry", command=self.delete_selected)
+
+    def _set_feedback(self, message: str, is_error: bool = False) -> None:
+        self._feedback_var.set(message)
+        self._feedback_label.configure(foreground="#b91c1c" if is_error else "#15803d")
+
+    def _on_double_click(self, _event: tk.Event) -> None:
+        if self._selected_meta and not is_expandable(self._selected_meta.value):
+            self._edit_text.focus_set()
+            self._edit_text.tag_add("sel", "1.0", "end-1c")
+
+    def _on_ctrl_enter(self) -> str:
+        self.apply_edit()
+        return "break"
+
+    def set_wrap(self, enabled: bool) -> None:
+        super().set_wrap(enabled)
+        self._edit_text.configure(wrap=tk.WORD if enabled else tk.NONE)
+
+    def _can_edit_selected(self, meta: Optional[_NodeMeta]) -> Tuple[bool, bool, str]:
+        """Return (can_edit_value, can_rename_key, reason)."""
+        if not meta:
+            return False, False, "No selection"
+        parent = meta.parent_container
+        if isinstance(parent, tuple):
+            return False, False, "Tuple item is immutable (edit parent tuple)"
+        if isinstance(parent, (set, frozenset)):
+            return False, False, "Set item is immutable (edit parent set)"
+        if isinstance(parent, dict):
+            return True, True, ""
+        if isinstance(parent, list):
+            return True, False, ""
+        return False, False, "Container cannot be edited directly"
+
+    def _on_selection_changed(self, meta: Optional[_NodeMeta]) -> None:
+        self._populate_editor(meta)
+
+    def _populate_editor(self, meta: Optional[_NodeMeta]) -> None:
+        can_val, can_key, reason = self._can_edit_selected(meta)
+        if not meta:
+            self._path_var.set("")
+            self._meta_var.set("No selection")
+            self._key_var.set("")
+            self._key_entry.configure(state=tk.DISABLED)
+            self._edit_text.configure(state=tk.NORMAL)
+            self._edit_text.delete("1.0", tk.END)
+            self._edit_text.configure(state=tk.DISABLED)
+            self._apply_btn.configure(state=tk.DISABLED)
+            self._revert_btn.configure(state=tk.DISABLED)
+            self._del_btn.configure(state=tk.DISABLED)
+            self._feedback_var.set("")
+            return
+
+        val = meta.value
+        tname = type_name(val)
+        if isinstance(val, (dict, list, tuple, set, frozenset, str)):
+            self._meta_var.set(f"{tname} ({len(val):,})")
+        else:
+            self._meta_var.set(tname)
+        self._path_var.set(meta.path)
+
+        # Key field
+        self._key_entry.configure(state=tk.NORMAL)
+        self._key_var.set(str(meta.entry_key) if can_key else meta.key_label)
+        if not can_key:
+            self._key_entry.configure(state=tk.DISABLED)
+
+        # Default type hint matches current value type cleanly
+        if val is None:
+            self._val_type_var.set("None")
+        elif isinstance(val, bool):
+            self._val_type_var.set("bool")
+        elif isinstance(val, int):
+            self._val_type_var.set("int")
+        elif isinstance(val, float):
+            self._val_type_var.set("float")
+        elif isinstance(val, str):
+            self._val_type_var.set("str")
+        elif isinstance(val, dict):
+            self._val_type_var.set("dict")
+        elif isinstance(val, list):
+            self._val_type_var.set("list")
+        elif isinstance(val, tuple):
+            self._val_type_var.set("tuple")
+        else:
+            self._val_type_var.set("auto")
+
+        # Value box text
+        if isinstance(val, str):
+            display_text = val
+        else:
+            display_text = format_value(val, mode="python", width=64)
+
+        self._edit_text.configure(state=tk.NORMAL)
+        self._edit_text.delete("1.0", tk.END)
+        self._edit_text.insert("1.0", display_text)
+        if not can_val:
+            self._edit_text.configure(state=tk.DISABLED)
+
+        self._apply_btn.configure(state=tk.NORMAL if can_val else tk.DISABLED)
+        self._revert_btn.configure(state=tk.NORMAL if can_val else tk.DISABLED)
+        self._del_btn.configure(state=tk.NORMAL if can_val else tk.DISABLED)
+        self._set_feedback(reason, is_error=bool(reason))
+
+    def revert_field(self) -> None:
+        self._populate_editor(self._selected_meta)
+        if self._selected_meta:
+            self._set_feedback("Reverted field")
+
+    def apply_edit(self) -> bool:
+        meta = self._selected_meta
+        item_id = self._selected_item_id
+        if not meta or not item_id:
+            return False
+
+        can_val, can_key, reason = self._can_edit_selected(meta)
+        if not can_val:
+            self._set_feedback(reason or "Cannot edit selection", is_error=True)
+            return False
+
+        raw_value = self._edit_text.get("1.0", "end-1c")
+        mode = self._val_type_var.get()
+        try:
+            new_value = parse_editor_value(raw_value, mode=mode)
+        except ValueError as exc:
+            self._set_feedback(str(exc), is_error=True)
+            return False
+
+        parent = meta.parent_container
+        old_key = meta.entry_key
+        renamed = False
+
+        if can_key and isinstance(parent, dict):
+            new_key_str = self._key_var.get()
+            if new_key_str == "":
+                self._set_feedback("Key cannot be empty.", is_error=True)
+                return False
+            # Keep original key type if unchanged as string (e.g. int key 1 stays int 1)
+            if new_key_str == str(old_key):
+                new_key = old_key
+            else:
+                if new_key_str in parent:
+                    self._set_feedback(f"Key '{new_key_str}' already exists.", is_error=True)
+                    return False
+                new_key = new_key_str
+                renamed = True
+
+            if renamed:
+                rebuilt = []
+                for k, v in parent.items():
+                    if k == old_key:
+                        rebuilt.append((new_key, new_value))
+                    else:
+                        rebuilt.append((k, v))
+                parent.clear()
+                parent.update(rebuilt)
+                meta.entry_key = new_key
+                meta.key_label = str(new_key)
+                parent_meta = self._nodes.get(meta.parent_item_id) if meta.parent_item_id else None
+                parent_path = parent_meta.path if parent_meta else ""
+                meta.path = format_path_segment(parent_path, meta.key_label)
+            else:
+                parent[old_key] = new_value
+        elif isinstance(parent, list):
+            try:
+                parent[old_key] = new_value
+            except (IndexError, TypeError) as exc:
+                self._set_feedback(f"Failed to update list item: {exc}", is_error=True)
+                return False
+
+        meta.value = new_value
+        self._reload_node_children(item_id)
+        self._refresh_row_and_ancestors(item_id)
+        self._path_var.set(meta.path)
+        tname = type_name(new_value)
+        if isinstance(new_value, (dict, list, tuple, set, frozenset, str)):
+            self._meta_var.set(f"{tname} ({len(new_value):,})")
+        else:
+            self._meta_var.set(tname)
+
+        self._set_dirty(True)
+        self._refresh_discovered_paths()
+        self._set_feedback("Applied ✓")
+        self._set_app_status(f"Editor updated {meta.path} ({tname})")
+        return True
+
+    def add_entry(self) -> None:
+        """Add a key to selected dict, item to selected list, or new top-level entry/record."""
+        meta = self._selected_meta
+        item_id = self._selected_item_id
+
+        # Determine target container and parent tree node
+        if meta and isinstance(meta.value, dict):
+            target_container: Any = meta.value
+            target_item_id = item_id or ""
+            prompt = f"Add key/value to dict at '{meta.path}':"
+            need_key = True
+        elif meta and isinstance(meta.value, list):
+            target_container = meta.value
+            target_item_id = item_id or ""
+            prompt = f"Append item to list at '{meta.path}':"
+            need_key = False
+        elif meta and isinstance(meta.parent_container, dict):
+            target_container = meta.parent_container
+            target_item_id = meta.parent_item_id
+            parent_meta = self._nodes.get(target_item_id) if target_item_id else None
+            where = parent_meta.path if parent_meta else "root"
+            prompt = f"Add sibling key/value to '{where}':"
+            need_key = True
+        elif self._is_single_document and self._records and isinstance(self._records[0], dict):
+            target_container = self._records[0]
+            target_item_id = ""
+            prompt = "Add top-level key/value to root dict:"
+            need_key = True
+        else:
+            target_container = self._records
+            target_item_id = ""
+            prompt = "Append new top-level record:"
+            need_key = False
+
+        dlg = _AddEntryDialog(
+            self,
+            title="Add Entry",
+            need_key=need_key,
+            mono_font=self._mono_font,
+            prompt_text=prompt,
+        )
+        self.wait_window(dlg)
+        if dlg.result is None:
+            return
+        new_key, new_val = dlg.result
+
+        if need_key and isinstance(target_container, dict):
+            assert new_key is not None
+            if new_key in target_container:
+                messagebox.showerror(
+                    "Duplicate key",
+                    f"Key '{new_key}' already exists.",
+                    parent=self.winfo_toplevel(),
+                )
+                return
+            target_container[new_key] = new_val
+            self._set_dirty(True)
+            self._refresh_discovered_paths()
+            if target_item_id:
+                self._reload_node_children(target_item_id)
+                self._ensure_children_loaded(target_item_id)
+                self._tree.item(target_item_id, open=True)
+                self._refresh_row_and_ancestors(target_item_id)
+            else:
+                self._apply_filter_and_sort(reset_page=False)
+            self._set_feedback(f"Added '{new_key}'")
+            self._set_app_status(f"Added key '{new_key}' in Editor")
+        elif isinstance(target_container, list):
+            target_container.append(new_val)
+            self._set_dirty(True)
+            self._refresh_discovered_paths()
+            if target_item_id:
+                self._reload_node_children(target_item_id)
+                self._ensure_children_loaded(target_item_id)
+                self._tree.item(target_item_id, open=True)
+                self._refresh_row_and_ancestors(target_item_id)
+            else:
+                self._page_index = max(0, self._total_pages() - 1)
+                self._apply_filter_and_sort(reset_page=False)
+            self._set_feedback("Appended item")
+            self._set_app_status("Appended new item in Editor")
+
+    def delete_selected(self) -> None:
+        meta = self._selected_meta
+        item_id = self._selected_item_id
+        if not meta or not item_id:
+            return
+        can_val, _can_key, reason = self._can_edit_selected(meta)
+        if not can_val:
+            self._set_feedback(reason or "Cannot delete selection", is_error=True)
+            return
+
+        parent = meta.parent_container
+        parent_item_id = meta.parent_item_id
+        deleted_path = meta.path
+
+        if isinstance(parent, dict):
+            parent.pop(meta.entry_key, None)
+        elif isinstance(parent, list):
+            try:
+                del parent[meta.entry_key]
+            except (IndexError, TypeError) as exc:
+                self._set_feedback(str(exc), is_error=True)
+                return
+
+        self._set_dirty(True)
+        self._refresh_discovered_paths()
+
+        if parent_item_id:
+            self._reload_node_children(parent_item_id)
+            self._refresh_row_and_ancestors(parent_item_id)
+            self._tree.selection_set(parent_item_id)
+            self._tree.focus(parent_item_id)
+        else:
+            self._apply_filter_and_sort(reset_page=False)
+
+        self._set_feedback(f"Deleted {deleted_path}")
+        self._set_app_status(f"Deleted {deleted_path} from Editor")
+
+    def load_copied_data(self, data: Any, is_single_document: bool, source_name: str) -> None:
+        if self._dirty:
+            proceed = messagebox.askyesno(
+                "Replace unsaved changes?",
+                "The Editor has unsaved changes.\nReplace them with the copied data from Reference?",
+                parent=self.winfo_toplevel(),
             )
+            if not proceed:
+                return
+        records = [copy.deepcopy(data)] if is_single_document else copy.deepcopy(list(data))
+        result = LoadResult(
+            records=records,
+            source_name=f"copy of {source_name}" if source_name else "copy",
+            source_path=None,
+            is_single_document=is_single_document,
+            format_detected="python-object" if is_single_document else "python-lines",
+        )
+        self._apply_load_result(result, elapsed_ms=0.0)
+        self._set_dirty(True)
+        self._set_feedback("Copied from Reference")
+        self._set_app_status(f"Copied '{source_name}' into Editor")
+
+    def new_dict(self) -> None:
+        if self._dirty:
+            proceed = messagebox.askyesno(
+                "Discard unsaved changes?",
+                "The Editor has unsaved changes.\nCreate a new empty dictionary?",
+                parent=self.winfo_toplevel(),
+            )
+            if not proceed:
+                return
+        self.load_data({}, source_name="untitled")
+        self._set_dirty(False)
+        self._set_feedback("New empty dict")
+
+    def save(self) -> bool:
+        if not self._source_path:
+            return self.save_as()
+        try:
+            fmt = save_file(
+                self._source_path,
+                self._records,
+                is_single_document=self._is_single_document,
+                format_hint=self._format_detected,
+            )
+            self._format_detected = fmt
+            self._set_dirty(False)
+            self._update_info(self._search_var.get().strip())
+            self._set_feedback("Saved ✓")
+            self._set_app_status(f"Saved {os.path.basename(self._source_path)} [{fmt}]")
+            return True
+        except Exception as exc:
+            messagebox.showerror(
+                "Save error",
+                f"Failed to save {self._source_path}:\n\n{exc}",
+                parent=self.winfo_toplevel(),
+            )
+            return False
+
+    def save_as(self) -> bool:
+        initial_dir = os.path.dirname(self._source_path) if self._source_path else os.getcwd()
+        default_ext = ".txt" if not self._is_single_document else ".json"
+        path = filedialog.asksaveasfilename(
+            parent=self.winfo_toplevel(),
+            title="Save Editor Dictionary As",
+            initialdir=initial_dir,
+            defaultextension=default_ext,
+            filetypes=[
+                ("Text / Python dict lines", "*.txt *.py *.dict"),
+                ("JSON file", "*.json"),
+                ("JSON Lines", "*.jsonl *.ndjson"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return False
+        self._source_path = os.path.abspath(path)
+        self._source_name = os.path.basename(self._source_path)
+        return self.save()
+
+
+class DictViewerApp:
+    """Dual-pane tkinter/ttk dictionary viewer & editor."""
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        initial_path: Optional[str] = None,
+        initial_data: Any = None,
+        editor_path: Optional[str] = None,
+        title: str = "Dict Viewer",
+    ) -> None:
+        self.root = root
+        self.base_title = title
+        self.root.title(title)
+        self.root.geometry("1360x780")
+        self.root.minsize(920, 560)
+
+        self._wrap_var = tk.BooleanVar(value=True)
+        self._status_var = tk.StringVar(
+            value="Left: Read-only Reference  |  Right: Editable Dictionary  |  Import files independently on each pane."
+        )
+
+        self._configure_style()
+        self._build_ui()
+        self._active_pane: DictPane = self.ref_pane
+        self._build_menu()
+        self._bind_shortcuts()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        if initial_data is not None:
+            self.ref_pane.load_data(initial_data, source_name=title)
+        elif initial_path:
+            self.ref_pane.open_file(initial_path)
+
+        if editor_path:
+            self.editor_pane.open_file(editor_path)
+
+    def _configure_style(self) -> None:
+        style = ttk.Style(self.root)
+        if "clam" in style.theme_names():
+            style.theme_use("clam")
+
+        self._ui_font, self._ui_font_bold, _small_font, self._mono_font = _detect_fonts()
+
+        bg = "#f3f4f6"
+        surface = "#ffffff"
+        border = "#cbd5e1"
+        text = "#1f2937"
+
+        self.root.configure(bg=bg)
+        style.configure(".", font=self._ui_font, background=bg, foreground=text)
+        style.configure("TFrame", background=bg)
+        style.configure("Surface.TFrame", background=surface)
+        style.configure("Surface.TLabel", background=surface, foreground=text)
+        style.configure("RefHeader.TFrame", background="#e8edf3")
+        style.configure("EditHeader.TFrame", background="#e0ecff")
+        style.configure("RefTitle.TLabel", background="#e8edf3", foreground="#1e293b", font=self._ui_font_bold)
+        style.configure("EditTitle.TLabel", background="#e0ecff", foreground="#1e3a8a", font=self._ui_font_bold)
+        style.configure("TLabel", background=bg, foreground=text)
+        style.configure("Muted.TLabel", background=bg, foreground="#64748b")
+        style.configure("Path.TLabel", background=surface, foreground="#1d4ed8", font=self._mono_font)
+        style.configure("Meta.TLabel", background=surface, foreground="#475569")
+        style.configure("Small.TButton", padding=(6, 2))
+        style.configure("Accent.TButton", padding=(10, 2), foreground="#ffffff", background="#2563eb")
+        style.map(
+            "Accent.TButton",
+            background=[("active", "#1d4ed8"), ("disabled", "#94a3b8")],
+            foreground=[("disabled", "#f1f5f9")],
+        )
+        style.configure("Status.TFrame", background="#e2e8f0")
+        style.configure("Status.TLabel", background="#e2e8f0", foreground="#334155")
+        style.configure(
+            "Treeview",
+            background=surface,
+            fieldbackground=surface,
+            foreground=text,
+            rowheight=22,
+            borderwidth=0,
+            font=self._mono_font,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#e9edf3",
+            foreground="#1f2937",
+            font=self._ui_font_bold,
+            borderwidth=1,
+            relief="flat",
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#dbeafe")],
+            foreground=[("selected", "#1e3a8a")],
+        )
+        style.map("Treeview.Heading", background=[("active", "#dde3ec")])
+        style.configure("TPanedwindow", background=border)
+        style.configure("TProgressbar", troughcolor="#dde2ea", background="#2563eb")
+
+    def _build_ui(self) -> None:
+        self._main_paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
+        self._main_paned.pack(fill=tk.BOTH, expand=True, padx=4, pady=(4, 2))
+
+        self.ref_pane = ReferencePane(
+            self._main_paned,
+            mono_font=self._mono_font,
+            on_copy_to_editor=self._copy_ref_to_editor,
+            on_focus_cb=self._set_active_pane,
+            on_status_cb=self._set_status,
+        )
+        self.editor_pane = EditorPane(
+            self._main_paned,
+            mono_font=self._mono_font,
+            on_focus_cb=self._set_active_pane,
+            on_status_cb=self._set_status,
+        )
+
+        self._main_paned.add(self.ref_pane, weight=1)
+        self._main_paned.add(self.editor_pane, weight=1)
+
+        status_bar = ttk.Frame(self.root, style="Status.TFrame", padding=(10, 4))
+        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+        ttk.Label(status_bar, textvariable=self._status_var, style="Status.TLabel").pack(
+            side=tk.LEFT, fill=tk.X, expand=True
+        )
+
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self.root)
+
+        file_menu = tk.Menu(menubar, tearoff=False)
+        file_menu.add_command(
+            label="Import Reference...",
+            accelerator="Ctrl+Shift+O",
+            command=self.ref_pane.prompt_import,
+        )
+        file_menu.add_command(
+            label="Import to Editor...",
+            accelerator="Ctrl+O",
+            command=self.editor_pane.prompt_import,
+        )
+        file_menu.add_separator()
+        file_menu.add_command(label="New Editor Dict", command=self.editor_pane.new_dict)
+        file_menu.add_command(
+            label="Save Editor", accelerator="Ctrl+S", command=self.editor_pane.save
+        )
+        file_menu.add_command(
+            label="Save Editor As...",
+            accelerator="Ctrl+Shift+S",
+            command=self.editor_pane.save_as,
+        )
+        file_menu.add_separator()
+        file_menu.add_command(label="Reload Reference", command=self.ref_pane.reload_current)
+        file_menu.add_command(label="Reload Editor", command=self.editor_pane.reload_current)
+        file_menu.add_separator()
+        file_menu.add_command(label="Reference Parse Warnings...", command=self.ref_pane.show_parse_warnings)
+        file_menu.add_command(label="Editor Parse Warnings...", command=self.editor_pane.show_parse_warnings)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self._on_close)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        edit_menu = tk.Menu(menubar, tearoff=False)
+        edit_menu.add_command(label="Copy Value", command=lambda: self._active_pane.copy_value())
+        edit_menu.add_command(label="Copy Key", command=lambda: self._active_pane.copy_key())
+        edit_menu.add_command(label="Copy Path", command=lambda: self._active_pane.copy_path())
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Apply Field Edit", command=self.editor_pane.apply_edit)
+        edit_menu.add_command(label="Add Entry to Editor", command=self.editor_pane.add_entry)
+        edit_menu.add_command(label="Delete Selected Entry", command=self.editor_pane.delete_selected)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Find in Active Pane", accelerator="Ctrl+F", command=lambda: self._active_pane.focus_search())
+        menubar.add_cascade(label="Edit", menu=edit_menu)
+
+        view_menu = tk.Menu(menubar, tearoff=False)
+        view_menu.add_command(label="Expand All (Reference)", command=self.ref_pane._expand_all_capped)
+        view_menu.add_command(label="Collapse All (Reference)", command=self.ref_pane._collapse_all)
+        view_menu.add_separator()
+        view_menu.add_command(label="Expand All (Editor)", command=self.editor_pane._expand_all_capped)
+        view_menu.add_command(label="Collapse All (Editor)", command=self.editor_pane._collapse_all)
+        view_menu.add_separator()
+        view_menu.add_checkbutton(
+            label="Word Wrap Detail / Editor", variable=self._wrap_var, command=self._apply_wrap
+        )
+        menubar.add_cascade(label="View", menu=view_menu)
+
+        self.root.config(menu=menubar)
+
+    def _bind_shortcuts(self) -> None:
+        self.root.bind("<Control-o>", lambda _e: self.editor_pane.prompt_import())
+        self.root.bind("<Control-O>", lambda _e: self.ref_pane.prompt_import())
+        self.root.bind("<Control-s>", lambda _e: self.editor_pane.save())
+        self.root.bind("<Control-S>", lambda _e: self.editor_pane.save_as())
+        self.root.bind("<Control-f>", lambda _e: self._active_pane.focus_search())
+        self.root.bind("<Control-F>", lambda _e: self._active_pane.focus_search())
+
+    def _set_active_pane(self, pane: DictPane) -> None:
+        self._active_pane = pane
+
+    def _set_status(self, message: str) -> None:
+        self._status_var.set(message)
+
+    def _apply_wrap(self) -> None:
+        enabled = self._wrap_var.get()
+        self.ref_pane.set_wrap(enabled)
+        self.editor_pane.set_wrap(enabled)
+
+    def _copy_ref_to_editor(self, data: Any, is_single_document: bool, source_name: str) -> None:
+        self.editor_pane.load_copied_data(data, is_single_document, source_name)
+
+    def _on_close(self) -> None:
+        if self.editor_pane.is_dirty:
+            answer = messagebox.askyesnocancel(
+                "Unsaved changes",
+                "The Editor pane has unsaved changes.\nSave before closing?",
+                parent=self.root,
+            )
+            if answer is None:
+                return
+            if answer is True and not self.editor_pane.save():
+                return
+        self.root.destroy()
 
 
 def _enable_dpi_awareness() -> None:
@@ -1120,7 +2075,7 @@ def _enable_dpi_awareness() -> None:
 
 
 def view_dict(data: Any, title: str = "Dict Viewer") -> None:
-    """Convenience helper to display an in-memory dictionary or list of dicts."""
+    """Open the dual-pane viewer with data loaded in the read-only Reference pane."""
     _enable_dpi_awareness()
     root = tk.Tk()
     DictViewerApp(root, initial_data=data, title=title)
@@ -1130,9 +2085,10 @@ def view_dict(data: Any, title: str = "Dict Viewer") -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     _enable_dpi_awareness()
     args = sys.argv[1:] if argv is None else argv
-    initial_path = args[0] if args else None
+    ref_path = args[0] if len(args) >= 1 else None
+    edit_path = args[1] if len(args) >= 2 else None
     root = tk.Tk()
-    DictViewerApp(root, initial_path=initial_path)
+    DictViewerApp(root, initial_path=ref_path, editor_path=edit_path)
     root.mainloop()
     return 0
 
