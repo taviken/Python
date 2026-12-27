@@ -6,7 +6,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import zlib
 
-from .data import parse_dictionaries, parse_edited_value, serialize_dictionaries
+from .data import (
+    flatten_dictionary_items,
+    parse_dictionaries,
+    parse_edited_value,
+    serialize_dictionaries,
+)
 from .project_session import parse_session, serialize_session
 from .theme import load_themes
 
@@ -174,10 +179,12 @@ class DictionaryViewer:
     def _create_tree(parent: ttk.Frame) -> ttk.Treeview:
         frame = ttk.Frame(parent, style="Panel.TFrame")
         frame.pack(fill="both", expand=True)
-        tree = ttk.Treeview(frame, columns=("value",), show="tree headings")
-        tree.heading("#0", text="Key")
+        tree = ttk.Treeview(frame, columns=("key", "value"), show="tree headings")
+        tree.heading("#0", text="Dictionary")
+        tree.heading("key", text="Key")
         tree.heading("value", text="Value")
-        tree.column("#0", width=180, minwidth=90)
+        tree.column("#0", width=135, minwidth=90, stretch=False)
+        tree.column("key", width=220, minwidth=110, stretch=False)
         tree.column("value", width=250, minwidth=100)
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scrollbar.set)
@@ -296,43 +303,36 @@ class DictionaryViewer:
         item_paths.clear()
         for index, dictionary in enumerate(dictionaries):
             record = tree.insert(
-                "", "end", text=f"Dictionary {index + 1}", values=("{...}",), open=True
+                "",
+                "end",
+                text=f"Dictionary {index + 1}",
+                values=("", "{...}"),
+                open=True,
             )
-            for key, value in dictionary.items():
-                self._insert_value(tree, record, index, (key,), key, value, item_paths)
-
-    def _insert_value(
-        self,
-        tree: ttk.Treeview,
-        parent: str,
-        record_index: int,
-        path: tuple[object, ...],
-        key: object,
-        value: object,
-        item_paths: dict[str, tuple[int, tuple[object, ...]]],
-    ) -> None:
-        display_value = "{...}" if isinstance(value, dict) else repr(value)
-        item = tree.insert(parent, "end", text=repr(key), values=(display_value,))
-        item_paths[item] = (record_index, path)
-        if isinstance(value, dict):
-            for child_key, child_value in value.items():
-                self._insert_value(
-                    tree,
-                    item,
-                    record_index,
-                    (*path, child_key),
-                    child_key,
-                    child_value,
-                    item_paths,
+            for path, value in flatten_dictionary_items(dictionary):
+                item = tree.insert(
+                    record,
+                    "end",
+                    text="",
+                    values=(self._format_key_path(path), repr(value)),
                 )
-            tree.item(item, open=True)
+                item_paths[item] = (index, path)
+
+    @staticmethod
+    def _format_key_path(path: tuple[object, ...]) -> str:
+        if all(
+            isinstance(key, str) and key and "." not in key
+            for key in path
+        ):
+            return ".".join(path)
+        return " / ".join(repr(key) for key in path)
 
     def _begin_edit(self, event: tk.Event) -> None:
         tree = self.working_tree
         item = tree.identify_row(event.y)
         column = tree.identify_column(event.x)
         bounds = tree.bbox(item, column) if item else ()
-        if column != "#1" or not item or item not in self._working_items or not bounds:
+        if column != "#2" or not item or item not in self._working_items or not bounds:
             return
 
         editor = tk.Entry(

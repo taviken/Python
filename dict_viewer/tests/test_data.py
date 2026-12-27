@@ -1,6 +1,11 @@
 import pytest
 
-from dict_viewer.data import parse_dictionaries, parse_edited_value, serialize_dictionaries
+from dict_viewer.data import (
+    flatten_dictionary_items,
+    parse_dictionaries,
+    parse_edited_value,
+    serialize_dictionaries,
+)
 from dict_viewer.project_session import parse_session, serialize_session
 from dict_viewer.theme import load_themes
 
@@ -15,6 +20,16 @@ def test_parse_dictionaries_reads_python_literals_one_per_line():
     assert dictionaries == [
         {"user": {"name": "Ada"}, "active": True},
         {"count": 3},
+    ]
+
+
+def test_flatten_dictionary_items_returns_leaf_paths_and_keeps_empty_dicts():
+    assert flatten_dictionary_items(
+        {"user": {"name": "Ada", "settings": {}}, "count": 3}
+    ) == [
+        (("user", "name"), "Ada"),
+        (("user", "settings"), {}),
+        (("count",), 3),
     ]
 
 

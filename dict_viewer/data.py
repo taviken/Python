@@ -3,6 +3,23 @@ from __future__ import annotations
 import ast
 
 
+def flatten_dictionary_items(
+    dictionary: dict[object, object],
+) -> list[tuple[tuple[object, ...], object]]:
+    items: list[tuple[tuple[object, ...], object]] = []
+
+    def visit(values: dict[object, object], prefix: tuple[object, ...] = ()) -> None:
+        for key, value in values.items():
+            path = (*prefix, key)
+            if isinstance(value, dict) and value:
+                visit(value, path)
+            else:
+                items.append((path, value))
+
+    visit(dictionary)
+    return items
+
+
 def parse_dictionaries(text: str) -> list[dict[object, object]]:
     dictionaries: list[dict[object, object]] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
