@@ -3,6 +3,7 @@ import pytest
 from dict_viewer.data import (
     flatten_dictionary_items,
     group_dictionaries_by_timestamp,
+    move_dictionary_to_group,
     move_timestamp_group,
     parse_dictionaries,
     parse_edited_value,
@@ -91,6 +92,35 @@ def test_move_timestamp_group_keeps_dictionaries_together_and_updates_group_time
         "also first",
     ]
     assert [dictionary["timestamp"] for dictionary in moved] == [1, 2, 3, 3]
+
+
+def test_move_dictionary_to_group_updates_its_timestamp_and_keeps_group_members():
+    dictionaries = [
+        {"timestamp": 1, "id": "first"},
+        {"timestamp": 1, "id": "stay"},
+        {"timestamp": 2, "id": "destination"},
+    ]
+
+    moved = move_dictionary_to_group(dictionaries, 0, 0, 1, 1)
+
+    assert [dictionary["id"] for dictionary in moved] == [
+        "stay",
+        "destination",
+        "first",
+    ]
+    assert [dictionary["timestamp"] for dictionary in moved] == [1, 2, 2]
+
+
+def test_move_dictionary_removes_empty_source_group():
+    dictionaries = [
+        {"timestamp": 1, "id": "source"},
+        {"timestamp": 2, "id": "target"},
+    ]
+
+    moved = move_dictionary_to_group(dictionaries, 0, 0, 1, 1)
+
+    assert [dictionary["id"] for dictionary in moved] == ["target", "source"]
+    assert [dictionary["timestamp"] for dictionary in moved] == [2, 2]
 
 
 @pytest.mark.parametrize(

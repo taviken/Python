@@ -99,6 +99,44 @@ def move_timestamp_group(
     return ordered
 
 
+def move_dictionary_to_group(
+    dictionaries: list[dict[object, object]],
+    source_group_index: int,
+    source_dictionary_index: int,
+    target_group_index: int,
+    target_dictionary_index: int,
+) -> list[dict[object, object]]:
+    groups = [
+        [dictionary for _index, dictionary in records]
+        for _key, records in group_dictionaries_by_timestamp(dictionaries)
+    ]
+    if not 0 <= source_group_index < len(groups):
+        raise IndexError("source group position is outside the timeline")
+    if not 0 <= target_group_index < len(groups):
+        raise IndexError("target group position is outside the timeline")
+
+    source_group = groups[source_group_index]
+    target_group = groups[target_group_index]
+    if not 0 <= source_dictionary_index < len(source_group):
+        raise IndexError("dictionary position is outside its source group")
+
+    dictionary = source_group.pop(source_dictionary_index)
+    if source_group_index == target_group_index:
+        if not 0 <= target_dictionary_index <= len(source_group):
+            raise IndexError("dictionary position is outside its target group")
+        source_group.insert(target_dictionary_index, dictionary)
+    else:
+        if not 0 <= target_dictionary_index <= len(target_group):
+            raise IndexError("dictionary position is outside its target group")
+        target_timestamp = target_group[0]["timestamp"]
+        if not source_group:
+            groups.pop(source_group_index)
+        dictionary["timestamp"] = target_timestamp
+        target_group.insert(target_dictionary_index, dictionary)
+
+    return [dictionary for group in groups for dictionary in group]
+
+
 def parse_dictionaries(text: str) -> list[dict[object, object]]:
     dictionaries: list[dict[object, object]] = []
     for line_number, line in enumerate(text.splitlines(), start=1):

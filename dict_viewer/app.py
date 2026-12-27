@@ -9,6 +9,7 @@ import zlib
 from .data import (
     flatten_dictionary_items,
     group_dictionaries_by_timestamp,
+    move_dictionary_to_group,
     move_timestamp_group,
     parse_dictionaries,
     parse_edited_value,
@@ -33,11 +34,21 @@ class DictionaryViewer:
         self._working: list[dict[object, object]] = []
         self._active_editor: tk.Entry | None = None
         self._dragged_group: list[dict[object, object]] | None = None
+        self._dragged_record: dict[object, object] | None = None
         self._dragged_card: ttk.Frame | None = None
         self._drag_placeholder: ttk.Frame | None = None
+        self._drag_placeholder_parent: ttk.Frame | None = None
+        self._drag_ghost: tk.Toplevel | None = None
+        self._drag_kind: str | None = None
+        self._drag_target_group: ttk.Frame | None = None
         self._drag_origin_y = 0
-        self._drag_pointer_offset = 0
         self._drag_active = False
+        self._rendered_groups: list[
+            tuple[ttk.Frame, list[dict[object, object]]]
+        ] = []
+        self._rendered_group_children: dict[
+            ttk.Frame, list[tuple[ttk.Frame, dict[object, object]]]
+        ] = {}
 
         self._configure_style()
         self._build_layout()
@@ -73,26 +84,18 @@ class DictionaryViewer:
             background=colors["panel"],
             bordercolor=colors["border"],
             relief="solid",
-            borderwidth=1,
-            padding=8,
+            borderwidth=2,
+            padding=12,
         )
         style.configure(
             "NestedCard.TFrame",
             background=colors["panel"],
             bordercolor=colors["border"],
             relief="solid",
-            borderwidth=1,
-            padding=6,
+            borderwidth=2,
+            padding=10,
         )
         style.configure("CardRow.TFrame", background=colors["panel"])
-        style.configure(
-            "Dragging.TFrame",
-            background=colors["selection"],
-            bordercolor=colors["accent"],
-            relief="solid",
-            borderwidth=2,
-            padding=8,
-        )
         style.configure(
             "DropPlaceholder.TFrame",
             background=colors["selection"],
@@ -111,7 +114,7 @@ class DictionaryViewer:
             "CardHeader.TLabel",
             background=colors["heading"],
             foreground=colors["foreground"],
-            padding=6,
+            padding=8,
         )
         style.configure(
             "CardKey.TLabel",
@@ -362,10 +365,13 @@ class DictionaryViewer:
             child.destroy()
 
         if editable:
+            self._rendered_groups.clear()
+            self._rendered_group_children.clear()
             for _key, entries in group_dictionaries_by_timestamp(dictionaries):
                 group = [dictionary for _index, dictionary in entries]
                 group_card = ttk.Frame(container, style="Card.TFrame")
-                group_card.pack(fill="x", padx=3, pady=5)
+                group_card.pack(fill="x", padx=3, pady=8)
+                self._rendered_groups.append((group_card, group))
                 header = ttk.Frame(group_card, style="CardHeader.TFrame")
                 header.pack(fill="x")
                 count_label = (
@@ -385,16 +391,24 @@ class DictionaryViewer:
                 move_handle.pack(side="right")
                 move_handle.bind(
                     "<ButtonPress-1>",
-                    lambda event, records=group, frame=group_card: self._start_card_drag(
+                    lambda event, records=group, frame=group_card: self._start_group_drag(
                         event, records, frame
                     ),
                 )
                 move_handle.bind("<B1-Motion>", self._update_card_drag)
                 move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
+                group_children = []
                 for index, dictionary in entries:
-                    self._create_dictionary_card(
-                        group_card, index, dictionary, editable=True, nested=True
+                    child_card = self._create_dictionary_card(
+                        group_card,
+                        index,
+                        dictionary,
+                        editable=True,
+                        nested=True,
+                        group_card=group_card,
                     )
+                    group_children.append((child_card, dictionary))
+                self._rendered_group_children[group_card] = group_children
         else:
             for index, dictionary in sort_dictionaries_by_timestamp(dictionaries):
                 self._create_dictionary_card(
@@ -409,12 +423,13 @@ class DictionaryViewer:
         *,
         editable: bool,
         nested: bool,
-    ) -> None:
+        group_card: ttk.Frame | None = None,
+    ) -> ttk.Frame:
         card = ttk.Frame(
             container,
             style="NestedCard.TFrame" if nested else "Card.TFrame",
         )
-        card.pack(fill="x", padx=4 if nested else 3, pady=4 if nested else 5)
+        card.pack(fill="x", padx=6 if nested else 3, pady=6 if nested else 8)
         header = ttk.Frame(card, style="CardHeader.TFrame")
         header.pack(fill="x")
         title = (
@@ -427,6 +442,22 @@ class DictionaryViewer:
             text=title,
             style="CardHeader.TLabel",
         ).pack(side="left", fill="x", expand=True)
+        if editable and nested and group_card is not None:
+            move_handle = ttk.Label(
+                header,
+                text="Move",
+                style="CardHeader.TLabel",
+                cursor="fleur",
+            )
+            move_handle.pack(side="right")
+            move_handle.bind(
+                "<ButtonPress-1>",
+                lambda event, item=dictionary, frame=card, parent=group_card: self._start_dictionary_drag(
+                    event, item, frame, parent
+                ),
+            )
+            move_handle.bind("<B1-Motion>", self._update_card_drag)
+            move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
 
         for path, value in flatten_dictionary_items(dictionary):
             row = ttk.Frame(card, style="CardRow.TFrame")
@@ -456,17 +487,47 @@ class DictionaryViewer:
                         event, item, item_path, label
                     ),
                 )
+        return card
 
-    def _start_card_drag(
+    def _start_group_drag(
         self,
         event: tk.Event,
         group: list[dict[object, object]],
         card: ttk.Frame,
     ) -> None:
+        self._start_drag(event, card, kind="group", group=group)
+
+    def _start_dictionary_drag(
+        self,
+        event: tk.Event,
+        dictionary: dict[object, object],
+        card: ttk.Frame,
+        group_card: ttk.Frame,
+    ) -> None:
+        self._start_drag(
+            event,
+            card,
+            kind="dictionary",
+            dictionary=dictionary,
+            group_card=group_card,
+        )
+
+    def _start_drag(
+        self,
+        event: tk.Event,
+        card: ttk.Frame,
+        *,
+        kind: str,
+        group: list[dict[object, object]] | None = None,
+        dictionary: dict[object, object] | None = None,
+        group_card: ttk.Frame | None = None,
+    ) -> None:
+        self._drag_kind = kind
         self._dragged_group = group
+        self._dragged_record = dictionary
         self._dragged_card = card
+        self._drag_target_group = group_card
         self._drag_origin_y = event.y_root
-        self._drag_pointer_offset = event.y_root - card.winfo_rooty()
         self._drag_active = False
 
     def _update_card_drag(self, event: tk.Event) -> None:
@@ -474,43 +535,83 @@ class DictionaryViewer:
             return
         if not self._drag_active and abs(event.y_root - self._drag_origin_y) >= 5:
             self._drag_active = True
-            self._dragged_card.configure(style="Dragging.TFrame")
-            self._drag_placeholder = ttk.Frame(
-                self.working_cards,
-                style="DropPlaceholder.TFrame",
-                height=self._dragged_card.winfo_height(),
+            self._create_drop_placeholder(
+                self._dragged_card.master, self._dragged_card.winfo_height()
             )
-            self._drag_placeholder.pack_propagate(False)
-            ttk.Label(
-                self._drag_placeholder,
-                text="Drop here",
-                style="DropPlaceholder.TLabel",
-                anchor="center",
-            ).pack(fill="both", expand=True)
-            self._drag_placeholder.pack(
-                fill="x", padx=3, pady=5, before=self._dragged_card
-            )
+            self._position_drop_placeholder(self._dragged_card.master, self._dragged_card)
             self._dragged_card.pack_forget()
+            colors = self.themes[self.current_theme]
+            self._drag_ghost = tk.Toplevel(self.root)
+            self._drag_ghost.overrideredirect(True)
+            self._drag_ghost.configure(bg=colors["accent"])
+            if self._drag_kind == "group" and self._dragged_group is not None:
+                preview = (
+                    f"Timestamp group · {self._dragged_group[0]['timestamp']} "
+                    f"· {len(self._dragged_group)} dictionaries"
+                )
+            elif self._dragged_record is not None:
+                preview = f"Dictionary · {self._dragged_record['timestamp']}"
+            else:
+                preview = "Dictionary"
+            tk.Label(
+                self._drag_ghost,
+                text=preview,
+                bg=colors["selection"],
+                fg=colors["foreground"],
+                padx=12,
+                pady=8,
+                borderwidth=2,
+                relief="solid",
+            ).pack(padx=2, pady=2)
 
-        if self._drag_active and self._dragged_card is not None:
-            pointer_y = self.working_canvas.canvasy(
-                event.y_root - self.working_canvas.winfo_rooty()
-            )
-            self._dragged_card.place(
-                x=0,
-                y=pointer_y - self._drag_pointer_offset,
-                width=self.working_cards.winfo_width(),
-            )
-            self._move_drop_placeholder(event.y_root)
+        if self._drag_active:
+            if self._drag_ghost is not None:
+                self._drag_ghost.geometry(f"+{event.x_root + 12}+{event.y_root + 12}")
+            if self._drag_kind == "group":
+                self._position_group_placeholder(event.y_root)
+            else:
+                self._position_dictionary_placeholder(event.x_root, event.y_root)
 
-    def _move_drop_placeholder(self, pointer_y: int) -> None:
+    def _create_drop_placeholder(
+        self, parent: ttk.Frame, height: int
+    ) -> None:
+        self._drag_placeholder = ttk.Frame(
+            parent,
+            style="DropPlaceholder.TFrame",
+            height=height,
+        )
+        self._drag_placeholder.pack_propagate(False)
+        ttk.Label(
+            self._drag_placeholder,
+            text="Drop here",
+            style="DropPlaceholder.TLabel",
+            anchor="center",
+        ).pack(fill="both", expand=True)
+        self._drag_placeholder_parent = parent
+
+    def _position_drop_placeholder(
+        self, parent: ttk.Frame, before: ttk.Widget | None
+    ) -> None:
         placeholder = self._drag_placeholder
         if placeholder is None:
             return
+        placeholder.pack_forget()
+        if before is None:
+            placeholder.pack(fill="x", padx=3, pady=5)
+        else:
+            placeholder.pack(fill="x", padx=3, pady=5, before=before)
+
+    def _position_group_placeholder(self, pointer_y: int) -> None:
+        if self._drag_placeholder_parent is not self.working_cards:
+            if self._drag_placeholder is not None:
+                self._drag_placeholder.destroy()
+            self._create_drop_placeholder(
+                self.working_cards,
+                self._dragged_card.winfo_height() if self._dragged_card else 40,
+            )
         cards = [
-            card
-            for card in self.working_cards.pack_slaves()
-            if card is not placeholder
+            card for card, _group in self._rendered_groups
+            if card is not self._dragged_card
         ]
         target = next(
             (
@@ -520,46 +621,124 @@ class DictionaryViewer:
             ),
             None,
         )
-        placeholder.pack_forget()
-        if target is None:
-            placeholder.pack(fill="x", padx=3, pady=5)
-        else:
-            placeholder.pack(fill="x", padx=3, pady=5, before=target)
+        self._position_drop_placeholder(self.working_cards, target)
+
+    def _position_dictionary_placeholder(self, pointer_x: int, pointer_y: int) -> None:
+        target_group = next(
+            (
+                group_card
+                for group_card, _records in self._rendered_groups
+                if group_card.winfo_rootx() <= pointer_x
+                <= group_card.winfo_rootx() + group_card.winfo_width()
+                and group_card.winfo_rooty() <= pointer_y
+                <= group_card.winfo_rooty() + group_card.winfo_height()
+            ),
+            None,
+        )
+        if target_group is None:
+            if self._drag_placeholder is not None:
+                self._drag_placeholder.destroy()
+            self._drag_placeholder = None
+            self._drag_placeholder_parent = None
+            self._drag_target_group = None
+            return
+
+        children = [
+            card
+            for card, _dictionary in self._rendered_group_children[target_group]
+            if card is not self._dragged_card
+        ]
+        target = next(
+            (
+                card
+                for card in children
+                if pointer_y < card.winfo_rooty() + card.winfo_height() / 2
+            ),
+            None,
+        )
+        if self._drag_placeholder_parent is not target_group:
+            if self._drag_placeholder is not None:
+                self._drag_placeholder.destroy()
+            self._create_drop_placeholder(
+                target_group,
+                self._dragged_card.winfo_height() if self._dragged_card else 40,
+            )
+        self._position_drop_placeholder(target_group, target)
+        self._drag_target_group = target_group
 
     def _finish_card_drag(self, event: tk.Event) -> None:
-        if (
-            self._drag_active
-            and self._dragged_group is not None
-            and self._drag_placeholder is not None
-        ):
-            target_index = self.working_cards.pack_slaves().index(
-                self._drag_placeholder
-            )
+        changed = False
+        if self._drag_active and self._drag_placeholder is not None:
             groups = group_dictionaries_by_timestamp(self._working)
-            source_index = next(
-                index
-                for index, (_key, entries) in enumerate(groups)
-                if len(entries) == len(self._dragged_group)
-                and all(
-                    dictionary is dragged
-                    for (_entry_index, dictionary), dragged in zip(
-                        entries, self._dragged_group
+            if self._drag_kind == "group" and self._dragged_group is not None:
+                target_index = self.working_cards.pack_slaves().index(
+                    self._drag_placeholder
+                )
+                source_index = next(
+                    index
+                    for index, (_key, entries) in enumerate(groups)
+                    if len(entries) == len(self._dragged_group)
+                    and all(
+                        dictionary is dragged
+                        for (_entry_index, dictionary), dragged in zip(
+                            entries, self._dragged_group
+                        )
                     )
                 )
-            )
-            self._drag_placeholder.destroy()
-            self._drag_placeholder = None
-            if self._dragged_card is not None:
-                self._dragged_card.place_forget()
-                self._dragged_card.pack(fill="x", padx=3, pady=5)
-            if source_index != target_index:
-                self._working = move_timestamp_group(
-                    self._working, source_index, target_index
+                if source_index != target_index:
+                    self._working = move_timestamp_group(
+                        self._working, source_index, target_index
+                    )
+                    changed = True
+            elif (
+                self._drag_kind == "dictionary"
+                and self._dragged_record is not None
+                and self._drag_target_group is not None
+            ):
+                target_group_index = next(
+                    index
+                    for index, (group_card, _records) in enumerate(
+                        self._rendered_groups
+                    )
+                    if group_card is self._drag_target_group
                 )
+                target_dictionary_index = (
+                    self._drag_target_group.pack_slaves().index(
+                        self._drag_placeholder
+                    )
+                    - 1
+                )
+                source_group_index, source_dictionary_index = next(
+                    (group_index, dictionary_index)
+                    for group_index, (_key, entries) in enumerate(groups)
+                    for dictionary_index, (_record_index, dictionary) in enumerate(
+                        entries
+                    )
+                    if dictionary is self._dragged_record
+                )
+                self._working = move_dictionary_to_group(
+                    self._working,
+                    source_group_index,
+                    source_dictionary_index,
+                    target_group_index,
+                    target_dictionary_index,
+                )
+                changed = True
+
+        if self._drag_placeholder is not None:
+            self._drag_placeholder.destroy()
+        if self._drag_ghost is not None:
+            self._drag_ghost.destroy()
+        if changed or self._drag_active:
             self._refresh_cards()
         self._dragged_group = None
+        self._dragged_record = None
         self._dragged_card = None
         self._drag_placeholder = None
+        self._drag_placeholder_parent = None
+        self._drag_ghost = None
+        self._drag_kind = None
+        self._drag_target_group = None
         self._drag_active = False
 
     @staticmethod
