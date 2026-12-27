@@ -121,9 +121,17 @@ class DictionaryViewer:
         panes.add(left, weight=1)
         panes.add(right, weight=1)
 
-        ttk.Label(left, text="Source · read only", font=("TkDefaultFont", 11, "bold")).pack(
-            anchor="w", pady=(0, 8)
+        source_header = ttk.Frame(left, style="Panel.TFrame")
+        source_header.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            source_header, text="Source · read only", font=("TkDefaultFont", 11, "bold")
+        ).pack(side="left")
+        ttk.Button(source_header, text="Clear", command=self.clear_source).pack(
+            side="right"
         )
+        ttk.Button(
+            source_header, text="Import…", command=self.import_source_file
+        ).pack(side="right", padx=(0, 8))
         ttk.Label(right, text="Editable copy", font=("TkDefaultFont", 11, "bold")).pack(
             anchor="w", pady=(0, 8)
         )
@@ -197,6 +205,29 @@ class DictionaryViewer:
         self._working = deepcopy(dictionaries)
         self.path_label.configure(text=str(path))
         self._refresh_trees()
+
+    def import_source_file(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="Import read-only source",
+            filetypes=(("Text files", "*.txt *.dict *.pydata"), ("All files", "*")),
+        )
+        if not selected:
+            return
+        path = Path(selected)
+        try:
+            dictionaries = parse_dictionaries(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError) as error:
+            messagebox.showerror("Could not import source", str(error), parent=self.root)
+            return
+
+        self._source = dictionaries
+        self.path_label.configure(text=f"Read-only source: {path}")
+        self._populate_tree(self.source_tree, self._source, self._source_items)
+
+    def clear_source(self) -> None:
+        self._source.clear()
+        self._populate_tree(self.source_tree, self._source, self._source_items)
+        self.path_label.configure(text="Read-only source cleared")
 
     def save_file(self) -> None:
         if not self._working:
