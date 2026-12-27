@@ -4,8 +4,10 @@ from copy import deepcopy
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import zlib
 
 from .data import parse_dictionaries, parse_edited_value, serialize_dictionaries
+from .project_session import parse_session, serialize_session
 from .theme import load_themes
 
 
@@ -77,6 +79,15 @@ class DictionaryViewer:
     def _build_layout(self) -> None:
         self.theme_var = tk.StringVar(value=self.current_theme)
         menubar = tk.Menu(self.root)
+        file_menu = tk.Menu(menubar, tearoff=False)
+        file_menu.add_command(label="Open project session…", command=self.open_session)
+        file_menu.add_command(label="Save project session…", command=self.save_session)
+        file_menu.add_separator()
+        file_menu.add_command(label="Open dictionaries…", command=self.open_file)
+        file_menu.add_command(
+            label="Save edited dictionaries as…", command=self.save_file
+        )
+        menubar.add_cascade(label="File", menu=file_menu)
         settings_menu = tk.Menu(menubar, tearoff=False)
         self.theme_menu = tk.Menu(settings_menu, tearoff=False)
         settings_menu.add_cascade(label="Theme", menu=self.theme_menu)
@@ -206,6 +217,39 @@ class DictionaryViewer:
             messagebox.showerror("Could not save file", str(error), parent=self.root)
             return
         self.path_label.configure(text=f"Saved: {selected}")
+
+    def save_session(self) -> None:
+        selected = filedialog.asksaveasfilename(
+            title="Save project session",
+            defaultextension=".ndvp",
+            filetypes=(("Dictionary Viewer project sessions", "*.ndvp"), ("All files", "*")),
+        )
+        if not selected:
+            return
+        try:
+            Path(selected).write_bytes(serialize_session(self._source, self._working))
+        except (OSError, TypeError, ValueError, zlib.error) as error:
+            messagebox.showerror("Could not save project session", str(error), parent=self.root)
+            return
+        self.path_label.configure(text=f"Session saved: {selected}")
+
+    def open_session(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="Open project session",
+            filetypes=(("Dictionary Viewer project sessions", "*.ndvp"), ("All files", "*")),
+        )
+        if not selected:
+            return
+        try:
+            source, working = parse_session(Path(selected).read_bytes())
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Could not open project session", str(error), parent=self.root)
+            return
+
+        self._source = source
+        self._working = working
+        self.path_label.configure(text=f"Session: {selected}")
+        self._refresh_trees()
 
     def _refresh_trees(self) -> None:
         self._populate_tree(self.source_tree, self._source, self._source_items)
