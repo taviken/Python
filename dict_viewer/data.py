@@ -65,20 +65,37 @@ def sort_dictionaries_by_timestamp(
     )
 
 
-def move_dictionaries_by_timestamp(
+def group_dictionaries_by_timestamp(
+    dictionaries: list[dict[object, object]],
+) -> list[tuple[float, list[tuple[int, dict[object, object]]]]]:
+    groups: list[tuple[float, list[tuple[int, dict[object, object]]]]] = []
+    for index, dictionary in sort_dictionaries_by_timestamp(dictionaries):
+        key = timestamp_sort_key(dictionary["timestamp"])
+        if groups and groups[-1][0] == key:
+            groups[-1][1].append((index, dictionary))
+        else:
+            groups.append((key, [(index, dictionary)]))
+    return groups
+
+
+def move_timestamp_group(
     dictionaries: list[dict[object, object]],
     source_index: int,
     target_index: int,
 ) -> list[dict[object, object]]:
-    ordered = [dictionary for _index, dictionary in sort_dictionaries_by_timestamp(dictionaries)]
-    if not 0 <= source_index < len(ordered) or not 0 <= target_index < len(ordered):
-        raise IndexError("dictionary position is outside the timeline")
+    groups = group_dictionaries_by_timestamp(dictionaries)
+    if not 0 <= source_index < len(groups) or not 0 <= target_index < len(groups):
+        raise IndexError("timeline group position is outside the timeline")
 
-    timestamps = [dictionary["timestamp"] for dictionary in ordered]
-    moved = ordered.pop(source_index)
-    ordered.insert(target_index, moved)
-    for dictionary, timestamp in zip(ordered, timestamps):
-        dictionary["timestamp"] = timestamp
+    timestamps = [records[0][1]["timestamp"] for _key, records in groups]
+    moved = groups.pop(source_index)
+    groups.insert(target_index, moved)
+
+    ordered: list[dict[object, object]] = []
+    for records, timestamp in zip((records for _key, records in groups), timestamps):
+        for _index, dictionary in records:
+            dictionary["timestamp"] = timestamp
+            ordered.append(dictionary)
     return ordered
 
 

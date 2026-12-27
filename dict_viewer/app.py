@@ -8,7 +8,8 @@ import zlib
 
 from .data import (
     flatten_dictionary_items,
-    move_dictionaries_by_timestamp,
+    group_dictionaries_by_timestamp,
+    move_timestamp_group,
     parse_dictionaries,
     parse_edited_value,
     sort_dictionaries_by_timestamp,
@@ -31,7 +32,7 @@ class DictionaryViewer:
         self._source: list[dict[object, object]] = []
         self._working: list[dict[object, object]] = []
         self._active_editor: tk.Entry | None = None
-        self._dragged_record: dict[object, object] | None = None
+        self._dragged_group: list[dict[object, object]] | None = None
         self._dragged_card: ttk.Frame | None = None
         self._drag_placeholder: ttk.Frame | None = None
         self._drag_origin_y = 0
@@ -74,6 +75,14 @@ class DictionaryViewer:
             relief="solid",
             borderwidth=1,
             padding=8,
+        )
+        style.configure(
+            "NestedCard.TFrame",
+            background=colors["panel"],
+            bordercolor=colors["border"],
+            relief="solid",
+            borderwidth=1,
+            padding=6,
         )
         style.configure("CardRow.TFrame", background=colors["panel"])
         style.configure(
@@ -179,7 +188,7 @@ class DictionaryViewer:
         ).pack(side="right", padx=(0, 8))
         ttk.Label(
             right,
-            text="Editable copy · timeline",
+            text="Editable timeline · timestamp groups",
             font=("TkDefaultFont", 11, "bold"),
         ).pack(anchor="w", pady=(0, 8))
         self.source_canvas, self.source_cards = self._create_card_list(left)
@@ -352,76 +361,109 @@ class DictionaryViewer:
         for child in container.winfo_children():
             child.destroy()
 
-        ordered_dictionaries = sort_dictionaries_by_timestamp(dictionaries)
-        for index, dictionary in ordered_dictionaries:
-            card = ttk.Frame(container, style="Card.TFrame")
-            card.pack(fill="x", padx=3, pady=5)
-            card_header = ttk.Frame(card, style="CardHeader.TFrame")
-            card_header.pack(fill="x")
-            ttk.Label(
-                card_header,
-                text=f"{dictionary['timestamp']} · Dictionary {index + 1}",
-                style="CardHeader.TLabel",
-            ).pack(side="left", fill="x", expand=True)
-            if editable:
+        if editable:
+            for _key, entries in group_dictionaries_by_timestamp(dictionaries):
+                group = [dictionary for _index, dictionary in entries]
+                group_card = ttk.Frame(container, style="Card.TFrame")
+                group_card.pack(fill="x", padx=3, pady=5)
+                header = ttk.Frame(group_card, style="CardHeader.TFrame")
+                header.pack(fill="x")
+                count_label = (
+                    "dictionary" if len(group) == 1 else "dictionaries"
+                )
+                ttk.Label(
+                    header,
+                    text=f"{group[0]['timestamp']} · {len(group)} {count_label}",
+                    style="CardHeader.TLabel",
+                ).pack(side="left", fill="x", expand=True)
                 move_handle = ttk.Label(
-                    card_header,
-                    text="Move",
+                    header,
+                    text="Move group",
                     style="CardHeader.TLabel",
                     cursor="fleur",
                 )
                 move_handle.pack(side="right")
                 move_handle.bind(
                     "<ButtonPress-1>",
-                    lambda event, item=dictionary, frame=card: self._start_card_drag(
-                        event, item, frame
+                    lambda event, records=group, frame=group_card: self._start_card_drag(
+                        event, records, frame
                     ),
                 )
-                move_handle.bind(
-                    "<B1-Motion>",
-                    self._update_card_drag,
-                )
-                move_handle.bind(
-                    "<ButtonRelease-1>",
-                    self._finish_card_drag,
+                move_handle.bind("<B1-Motion>", self._update_card_drag)
+                move_handle.bind("<ButtonRelease-1>", self._finish_card_drag)
+                for index, dictionary in entries:
+                    self._create_dictionary_card(
+                        group_card, index, dictionary, editable=True, nested=True
+                    )
+        else:
+            for index, dictionary in sort_dictionaries_by_timestamp(dictionaries):
+                self._create_dictionary_card(
+                    container, index, dictionary, editable=False, nested=False
                 )
 
-            for path, value in flatten_dictionary_items(dictionary):
-                row = ttk.Frame(card, style="CardRow.TFrame")
-                row.pack(fill="x", pady=(6, 0))
-                ttk.Label(
-                    row,
-                    text=self._format_key_path(path),
-                    style="CardKey.TLabel",
-                    anchor="nw",
-                    wraplength=150,
-                ).grid(row=0, column=0, sticky="new", padx=(2, 10))
-                value_label = ttk.Label(
-                    row,
-                    text=repr(value),
-                    style="CardValue.TLabel",
-                    anchor="nw",
-                    justify="left",
-                    wraplength=200,
+    def _create_dictionary_card(
+        self,
+        container: ttk.Frame,
+        index: int,
+        dictionary: dict[object, object],
+        *,
+        editable: bool,
+        nested: bool,
+    ) -> None:
+        card = ttk.Frame(
+            container,
+            style="NestedCard.TFrame" if nested else "Card.TFrame",
+        )
+        card.pack(fill="x", padx=4 if nested else 3, pady=4 if nested else 5)
+        header = ttk.Frame(card, style="CardHeader.TFrame")
+        header.pack(fill="x")
+        title = (
+            f"Dictionary {index + 1}"
+            if nested
+            else f"{dictionary['timestamp']} · Dictionary {index + 1}"
+        )
+        ttk.Label(
+            header,
+            text=title,
+            style="CardHeader.TLabel",
+        ).pack(side="left", fill="x", expand=True)
+
+        for path, value in flatten_dictionary_items(dictionary):
+            row = ttk.Frame(card, style="CardRow.TFrame")
+            row.pack(fill="x", pady=(6, 0))
+            ttk.Label(
+                row,
+                text=self._format_key_path(path),
+                style="CardKey.TLabel",
+                anchor="nw",
+                wraplength=150,
+            ).grid(row=0, column=0, sticky="new", padx=(2, 10))
+            value_label = ttk.Label(
+                row,
+                text=repr(value),
+                style="CardValue.TLabel",
+                anchor="nw",
+                justify="left",
+                wraplength=200,
+            )
+            value_label.grid(row=0, column=1, sticky="new", padx=(0, 2))
+            row.columnconfigure(0, weight=1, minsize=100)
+            row.columnconfigure(1, weight=2)
+            if editable:
+                value_label.bind(
+                    "<Double-1>",
+                    lambda event, item=dictionary, item_path=path, label=value_label: self._begin_edit(
+                        event, item, item_path, label
+                    ),
                 )
-                value_label.grid(row=0, column=1, sticky="new", padx=(0, 2))
-                row.columnconfigure(0, weight=1, minsize=100)
-                row.columnconfigure(1, weight=2)
-                if editable:
-                    value_label.bind(
-                        "<Double-1>",
-                        lambda event, item=dictionary, item_path=path, label=value_label: self._begin_edit(
-                            event, item, item_path, label
-                        ),
-                    )
 
     def _start_card_drag(
         self,
         event: tk.Event,
-        dictionary: dict[object, object],
+        group: list[dict[object, object]],
         card: ttk.Frame,
     ) -> None:
-        self._dragged_record = dictionary
+        self._dragged_group = group
         self._dragged_card = card
         self._drag_origin_y = event.y_root
         self._drag_pointer_offset = event.y_root - card.winfo_rooty()
@@ -487,20 +529,23 @@ class DictionaryViewer:
     def _finish_card_drag(self, event: tk.Event) -> None:
         if (
             self._drag_active
-            and self._dragged_record is not None
+            and self._dragged_group is not None
             and self._drag_placeholder is not None
         ):
             target_index = self.working_cards.pack_slaves().index(
                 self._drag_placeholder
             )
-            timeline = [
-                dictionary
-                for _index, dictionary in sort_dictionaries_by_timestamp(self._working)
-            ]
+            groups = group_dictionaries_by_timestamp(self._working)
             source_index = next(
                 index
-                for index, dictionary in enumerate(timeline)
-                if dictionary is self._dragged_record
+                for index, (_key, entries) in enumerate(groups)
+                if len(entries) == len(self._dragged_group)
+                and all(
+                    dictionary is dragged
+                    for (_entry_index, dictionary), dragged in zip(
+                        entries, self._dragged_group
+                    )
+                )
             )
             self._drag_placeholder.destroy()
             self._drag_placeholder = None
@@ -508,11 +553,11 @@ class DictionaryViewer:
                 self._dragged_card.place_forget()
                 self._dragged_card.pack(fill="x", padx=3, pady=5)
             if source_index != target_index:
-                self._working = move_dictionaries_by_timestamp(
+                self._working = move_timestamp_group(
                     self._working, source_index, target_index
                 )
             self._refresh_cards()
-        self._dragged_record = None
+        self._dragged_group = None
         self._dragged_card = None
         self._drag_placeholder = None
         self._drag_active = False

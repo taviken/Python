@@ -2,7 +2,8 @@ import pytest
 
 from dict_viewer.data import (
     flatten_dictionary_items,
-    move_dictionaries_by_timestamp,
+    group_dictionaries_by_timestamp,
+    move_timestamp_group,
     parse_dictionaries,
     parse_edited_value,
     sort_dictionaries_by_timestamp,
@@ -55,21 +56,41 @@ def test_sort_dictionaries_by_timestamp_returns_chronological_order():
     assert [index for index, _dictionary in ordered] == [1, 2, 0]
 
 
-def test_move_dictionaries_reorders_cards_and_reassigns_timestamps():
+def test_group_dictionaries_collects_records_with_equal_timestamps():
     dictionaries = [
         {"timestamp": 1, "id": "first"},
+        {"timestamp": "1970-01-01T00:00:01Z", "id": "also first"},
+        {"timestamp": 2, "id": "second"},
+    ]
+
+    groups = group_dictionaries_by_timestamp(dictionaries)
+
+    assert [
+        [dictionary["id"] for _index, dictionary in records]
+        for _timestamp, records in groups
+    ] == [
+        ["first", "also first"],
+        ["second"],
+    ]
+
+
+def test_move_timestamp_group_keeps_dictionaries_together_and_updates_group_times():
+    dictionaries = [
+        {"timestamp": 1, "id": "first"},
+        {"timestamp": 1, "id": "also first"},
         {"timestamp": 2, "id": "second"},
         {"timestamp": 3, "id": "third"},
     ]
 
-    moved = move_dictionaries_by_timestamp(dictionaries, 0, 2)
+    moved = move_timestamp_group(dictionaries, 0, 2)
 
     assert [dictionary["id"] for dictionary in moved] == [
         "second",
         "third",
         "first",
+        "also first",
     ]
-    assert [dictionary["timestamp"] for dictionary in moved] == [1, 2, 3]
+    assert [dictionary["timestamp"] for dictionary in moved] == [1, 2, 3, 3]
 
 
 @pytest.mark.parametrize(
